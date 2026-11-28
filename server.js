@@ -5,7 +5,7 @@
 // relayé depuis moins de 3 h pour le MÊME service et le MÊME envoi (destination, colis, date), un corps d'achat strict (aucun
 // supplément ni ramassage glissé dedans) et, dès que l'app Shopify est branchée (toujours en production), une vraie commande
 // Shopify (payée ou non), pas annulée, pas encore traitée, livrée au code postal de l'envoi.
-// Plus de plafond de prix (décision d'Alexandre, 2026-10-26) : seulement un garde-fou technique (500 $ taxes incluses par défaut)
+// Plafond de prix : 25 $ avant taxes par étiquette depuis le 28 nov. 2026 (aucun du 26 oct. au 28 nov.), plus un garde-fou technique (500 $ taxes incluses par défaut)
 // qui n'attrape qu'une erreur de calcul.
 // /magasinage/* : magasinage Shopify encadré (voir magasinage.js) : listes à lire, lectures avec empreinte de contrôle,
 // prix contre-vérifiés. Ces routes prennent une clé à part (x-cle-magasinage), qui n'ouvre RIEN d'autre (ni achat, ni ramassage).
@@ -124,6 +124,9 @@ let compteurJour = { jour: "", n: 0 };
 // la clé d'idempotence (Freightcom reconnaît alors un 2e achat de la même commande, même après un redémarrage).
 // En cas de doute, elle REFUSE.
 const GARDE_TECHNIQUE = Math.min(1000, Number(process.env.GARDE_TECHNIQUE_DOLLARS || "500") || 500);
+// Plafond par étiquette (Alexandre, 28 nov. 2026 : « bloque la passerelle à 25 $ », « elle doit rejeter et informer ») : avant taxes.
+// Dernier rempart : le connecteur refuse déjà avant d'acheter ; ici, tout achat (POST /shipment) au-dessus est refusé.
+const PLAFOND_HT = Math.min(25, Number(process.env.PLAFOND_ETIQUETTE_HT || "25") || 25);
 const VALIDITE_TARIF_MS = 3 * 3600e3;
 const MAX_MEMOIRE = 5000;
 const soumissions = new Map();   // request_id -> { envoi (empreinte), le (heure de la soumission) }
@@ -174,7 +177,10 @@ function retenirTarifs(json, rid) {
   for (const r of rates) {
     const id = r && (r.service_id ?? (r.service && (r.service.id ?? r.service.service_id)) ?? r.serviceId);
     const montant = nombre(r && (r.total ?? r.total_charge ?? r.price));
-    if (id && montant) { tarifsVus.set(String(id) + "|" + s.envoi, { montant, le: s.le }); n++; }
+    // Avant taxes = total moins les taxes (sans taxes lisibles : le total, donc plus prudent).
+    const taxes = Array.isArray(r && r.taxes) ? r.taxes.reduce((t, x) => t + (nombre(x && x.amount) || 0), 0) : 0;
+    const montant_ht = montant ? Math.round((montant - taxes) * 100) / 100 : null;
+    if (id && montant) { tarifsVus.set(String(id) + "|" + s.envoi, { montant, montant_ht, le: s.le }); n++; }
   }
   return n;
 }
@@ -191,6 +197,7 @@ function verifierPrix(corps, cleIdem) {
   if (!t) return `aucun tarif relaye par la passerelle pour le service ${nomService} et cet envoi exact (meme destination, memes colis, meme date) : redemander une soumission`;
   if (Date.now() - t.le > VALIDITE_TARIF_MS) return "tarif trop vieux (plus de 3 h) : redemander une soumission";
   if (!(t.montant > 0) || t.montant > GARDE_TECHNIQUE) return `prix anormal (${t.montant} $, garde-fou technique de ${GARDE_TECHNIQUE} $) : erreur probable, a verifier`;
+  if (!(t.montant_ht < PLAFOND_HT)) return `etiquette REFUSEE : ${t.montant_ht} $ avant taxes, plafond de ${PLAFOND_HT} $ par etiquette (Alexandre, 28 nov. 2026) ; rien achete`;
   return null;
 }
 // Corps d'achat STRICT : exactement les champs que mettent le connecteur et la tâche d'achat, rien d'autre (pas d'assurance,
@@ -310,7 +317,7 @@ async function traiterRequete(req, res) {
     res.end(JSON.stringify(obj));
   };
 
-  if (req.url === "/" || req.url === "/health") return send(200, { ok: true, env: ENV, achats_actives: ACHATS_ACTIVES, max_achats_jour: MAX_ACHATS_JOUR, garde_technique_ttc: GARDE_TECHNIQUE, ramassages_actives: RAMASSAGES_ACTIVES, max_ramassages_jour: MAX_RAM_JOUR, max_adresses_jour: MAX_ADRESSES_JOUR, jeton_geocoder: !!GEOCODER_AUTH, chemin_ramassage: CHEMIN_RAM, demarre_le: DEMARRE_LE, connecteur: connecteur.etatPublic(), magasinage: Object.assign(magasinage.etatPublic(), { cle_lecture: !!CLE_MAGASINAGE }), chitchats: chitchats.etatPublic() });
+  if (req.url === "/" || req.url === "/health") return send(200, { ok: true, env: ENV, achats_actives: ACHATS_ACTIVES, max_achats_jour: MAX_ACHATS_JOUR, garde_technique_ttc: GARDE_TECHNIQUE, plafond_etiquette_ht: PLAFOND_HT, ramassages_actives: RAMASSAGES_ACTIVES, max_ramassages_jour: MAX_RAM_JOUR, max_adresses_jour: MAX_ADRESSES_JOUR, jeton_geocoder: !!GEOCODER_AUTH, chemin_ramassage: CHEMIN_RAM, demarre_le: DEMARRE_LE, connecteur: connecteur.etatPublic(), magasinage: Object.assign(magasinage.etatPublic(), { cle_lecture: !!CLE_MAGASINAGE }), chitchats: chitchats.etatPublic() });
   const path = req.url.split("?")[0];
   // Connecteur du Poste : protégé par son adresse secrète (mauvais jeton = 404), pas par x-proxy-key.
   if (path.startsWith("/mcp/")) return connecteur.traiter(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur du connecteur" }); else res.end(); } catch {} });

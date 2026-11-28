@@ -37,7 +37,7 @@ const { M, erreurMoteur, SHOP, appShopify, shopify, REQ_COMMANDES, cpNorm, maint
 let PDFDocument = null;
 try { ({ PDFDocument } = require("pdf-lib")); } catch { /* signalé par l'outil etat */ }
 
-const VERSION = "1.9.2";
+const VERSION = "1.10.0";
 const PORT = process.env.PORT || 10000;
 const PROXY_KEY = process.env.PROXY_KEY || "";
 const ENV = (process.env.FREIGHTCOM_ENV || "test").toLowerCase();
@@ -47,10 +47,16 @@ const ACHATS_ACTIVES = (process.env.ACHATS_ACTIVES || "non").toLowerCase() === "
 const TEL_USINE = (process.env.ORIGINE_TELEPHONE || (ENV === "production" ? "5815805182" : "")).replace(/\D/g, "").slice(-10);
 const TEL_ORIGINE = TEL_USINE.length === 10 ? TEL_USINE : (ENV === "test" ? "4185550100" : "");   // numéro fictif permis en test seulement
 const MAX_LOT = 15;
-// Plus de plafond de prix (décision d'Alexandre, 2026-10-26 : « y'a pas vraiment de max, faut juste que ce soit le moins cher »).
-// Reste un garde-fou TECHNIQUE (taxes incluses) qui n'attrape qu'une erreur de calcul (des cents lus comme des dollars) ;
+// Du 26 oct. au 28 nov. 2026 : aucun plafond de prix (« y'a pas vraiment de max, faut juste que ce soit le moins cher »).
+// Depuis le 28 nov. 2026 : plafond de 25 $ avant taxes par étiquette (PLAFOND_HT, plus bas). Reste aussi un garde-fou TECHNIQUE (taxes incluses) qui n'attrape qu'une erreur de calcul (des cents lus comme des dollars) ;
 // la passerelle applique le même.
 const GARDE_TECHNIQUE = Math.min(1000, Number(process.env.GARDE_TECHNIQUE_DOLLARS || "500") || 500);
+// PLAFOND PAR ÉTIQUETTE (1.10.0, Alexandre, 28 nov. 2026, après #12944 aux Îles-de-la-Madeleine : GLS 161,21 $ pour 3 cannes) :
+// « je veux que tu bloques la passerelle à 25 $ » ; « elle doit rejeter et informer ». Avant taxes, comme le seuil du Poste (25 $).
+// À 25 $ et plus : RIEN n'est acheté, le résultat du lot dit « étiquette REFUSÉE », le prix trouvé et quoi faire (le Poste l'affiche
+// sous « Sautée »). Vaut pour tout : B2C, B2B, Freightcom et Chit Chats ; la passerelle (POST /shipment) refuse aussi au même seuil.
+// PLAFOND_ETIQUETTE_HT peut seulement le baisser.
+const PLAFOND_HT = Math.min(25, Number(process.env.PLAFOND_ETIQUETTE_HT || "25") || 25);
 // Moyen de paiement Freightcom (décision d'Alexandre, 26 oct. 2026 : solde prépayé à rechargement automatique). Valeurs
 // permises : prepaid, credit-card, net-terms. Toute autre valeur : aucun achat (le lot s'arrête avec un message clair).
 const MOYEN_PAIEMENT = (process.env.FREIGHTCOM_PAIEMENT || "prepaid").trim().toLowerCase();
@@ -267,6 +273,12 @@ function vueLot(l) {
 }
 const rien = (raison, plus = {}) => Object.assign({ statut: "saute", raison, transporteur: null, service: null, montant_ttc: null, suivi: null, tracking_url: null, shipment_id: null, pages: 0 }, plus);
 const erreur = (raison, plus = {}) => Object.assign(rien(raison, plus), { statut: "erreur" });
+// Texte d'une étiquette refusée au plafond (affiché tel quel dans le Poste, sous « Sautée »).
+const fmt2 = (v) => Number(v).toFixed(2).replace(".", ",");
+function texteRefus(transp, service, ht, ttc) {
+  const prix = `${fmt2(ht)} $ avant taxes` + (Number.isFinite(ttc) && ttc > 0 ? ` (${fmt2(ttc)} $ taxes incluses)` : "");
+  return `étiquette REFUSÉE : ${[transp, service].filter(Boolean).join(" ")} à ${prix}, plafond de ${PLAFOND_HT} $ ; rien acheté. Demander à Alexandre, ou comparer avec Postes Canada dans Shopify.`;
+}
 
 // ---------- Hors Canada : Chit Chats (24 nov. 2026) ----------
 // Codes du plan qui ne bloquent pas un envoi Chit Chats : HORS_CANADA (c'est le but), ADRESSE (le moteur exige une province, absente dans
@@ -364,6 +376,7 @@ async function traiterLot(l, regle) {
         if (pdf) { l.pdfs.push(pdf); r.pages = await pagesPdf(pdf); }
         else if (r.statut === "achete" || r.statut === "deja_achete") r.raison = (r.raison ? r.raison + " ; " : "") + "étiquette achetée mais PDF non récupéré";
         if (r.statut === "achete" && Number.isFinite(r.montant_ttc)) l.cout += r.montant_ttc;
+        if (r.plafond) l.refusees = (l.refusees || 0) + 1;
         l.resultats[no] = r;
         continue;
       }
@@ -433,6 +446,11 @@ async function traiterLot(l, regle) {
       const base = { transporteur: retenu.transporteur, service: retenu.service, montant_ttc: Number.isFinite(ttc) ? ttc : null, montant_ht: retenu.montant, comparaison,
         boite: p.boite ? p.boite.nom : null, poids_lb: p.poids_lb, boite_choisie: !!p.boite_choisie };
       if (!(ttc > 0) || ttc > GARDE_TECHNIQUE) { l.resultats[no] = rien(`prix anormal (${Number.isFinite(ttc) ? ttc.toFixed(2) : "?"} $ taxes incluses ; garde-fou technique de ${GARDE_TECHNIQUE} $) : à vérifier`, base); continue; }
+      if (!(Number(retenu.montant) < PLAFOND_HT)) {
+        l.refusees = (l.refusees || 0) + 1;
+        l.resultats[no] = rien(texteRefus(retenu.transporteur, retenu.service, Number(retenu.montant), ttc), Object.assign({}, base, { plafond: true, plafond_ht: PLAFOND_HT, lien }));
+        continue;
+      }
 
       // Achat (une étiquette par commande ; la passerelle refuse un 2e achat, un service qu'elle n'a pas vu et un prix anormal)
       if (!TEL_ORIGINE) { l.resultats[no] = erreur("téléphone de l'usine manquant (ORIGINE_TELEPHONE) : achat refusé", base); continue; }
@@ -506,6 +524,7 @@ async function traiterLot(l, regle) {
       const autres = [...tailles].filter((t) => t !== "288×432");
       if (autres.length) l.note = "pages qui ne font pas 4×6 (288×432 points) : " + autres.join(", ");
     }
+    if (l.refusees) l.note = (l.note ? l.note + " ; " : "") + `${l.refusees} étiquette${l.refusees > 1 ? "s" : ""} REFUSÉE${l.refusees > 1 ? "S" : ""} : ${PLAFOND_HT} $ et plus avant taxes (rien acheté, voir chaque commande)`;
     l.statut = "termine";
   } catch (e) {
     l.statut = Object.keys(l.resultats).length ? "termine" : "erreur";
@@ -519,7 +538,7 @@ async function traiterLot(l, regle) {
 
 // ---------- Outils ----------
 const OUTILS = [
-  { name: "lancer_lot", description: "Démarre l'achat des étiquettes 4×6 d'un lot du Poste d'expédition d'Unique Plastique (Freightcom : en production, de VRAIES étiquettes payées par le moyen de paiement de la passerelle ; en test, le bac à sable). La passerelle relit les commandes dans Shopify, vérifie les adresses signalées, redemande les tarifs Freightcom en direct, les compare aux prix Shopify contre-vérifiés (deux lectures concordantes du calculateur) ou, à défaut, à l'estimation de la table Shopify mesurée (même boîte, même poids, même région ; Shopify retenu seulement s'il bat Freightcom d'au moins la marge) et prend le moins cher avant taxes parmi UPS, GLS et Postes Canada, sans plafond de prix (garde-fou technique de 500 $ seulement). Commande hors Canada (depuis 1.7.0) : étiquette Chit Chats (le moins cher avec suivi, plus rapide si le client l'a payé ; douane ACEUM remplie), ajoutée au lot Chit Chats du jour. Freightcom moins cher : achète au plus une étiquette par commande et assemble un seul PDF. Shopify moins cher : n'achète rien et le dit (statut shopify_moins_cher). Répond tout de suite ; suivre avec etat_lot. Même lot_id = même lot (rien n'est racheté).",
+  { name: "lancer_lot", description: "Démarre l'achat des étiquettes 4×6 d'un lot du Poste d'expédition d'Unique Plastique (Freightcom : en production, de VRAIES étiquettes payées par le moyen de paiement de la passerelle ; en test, le bac à sable). La passerelle relit les commandes dans Shopify, vérifie les adresses signalées, redemande les tarifs Freightcom en direct, les compare aux prix Shopify contre-vérifiés (deux lectures concordantes du calculateur) ou, à défaut, à l'estimation de la table Shopify mesurée (même boîte, même poids, même région ; Shopify retenu seulement s'il bat Freightcom d'au moins la marge) et prend le moins cher avant taxes parmi UPS, GLS et Postes Canada. Plafond de 25 $ avant taxes par étiquette (depuis le 28 nov. 2026) : à 25 $ et plus, rien n'est acheté et le résultat de la commande dit « étiquette REFUSÉE » avec le prix trouvé (B2C, B2B et Chit Chats). Commande hors Canada (depuis 1.7.0) : étiquette Chit Chats (le moins cher avec suivi, plus rapide si le client l'a payé ; douane ACEUM remplie), ajoutée au lot Chit Chats du jour. Freightcom moins cher : achète au plus une étiquette par commande et assemble un seul PDF. Shopify moins cher : n'achète rien et le dit (statut shopify_moins_cher). Répond tout de suite ; suivre avec etat_lot. Même lot_id = même lot (rien n'est racheté).",
     annotations: { title: "Acheter les étiquettes d'un lot", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: { type: "object", additionalProperties: false, required: ["lot_id", "commandes", "regle"], properties: {
       lot_id: { type: "string", pattern: "^L\\d{8}-\\d{6}-[a-z0-9]{4}$", description: "identifiant du lot écrit par le Poste" },
@@ -614,7 +633,7 @@ async function appelerOutil(nom, args) {
   if (erreurMoteur) throw new Error(erreurMoteur);
   if (nom === "etat") {
     const h = await passerelle("GET", "/health");
-    return Object.assign({}, h.json || {}, { connecteur: VERSION, app_shopify: appShopify(), boutique: SHOP || null, shopify: await diagnosticShopify(), pdf_lib: !!PDFDocument, telephone_usine: !!TEL_USINE, garde_technique_ttc: GARDE_TECHNIQUE, magasinage: magasinage.etat(),
+    return Object.assign({}, h.json || {}, { connecteur: VERSION, app_shopify: appShopify(), boutique: SHOP || null, shopify: await diagnosticShopify(), pdf_lib: !!PDFDocument, telephone_usine: !!TEL_USINE, garde_technique_ttc: GARDE_TECHNIQUE, plafond_etiquette_ht: PLAFOND_HT, magasinage: magasinage.etat(),
       table_shopify: TABLE_SH ? { version: TABLE_SH.version, mesure_le: TABLE_SH.mesure_le, valide_jusqu_au: TABLE_SH.valide_jusqu_au, origine_cp: TABLE_SH.origine_cp, zones: Object.keys(TABLE_SH.zones).length, rta: Object.keys(TABLE_SH.rta).length, groupes: Object.keys(TABLE_SH.groupes || {}).length } : { erreur: ERREUR_TABLE || "absente" },
       lot_en_cours: [...lots.values()].some((l) => l.statut === "en_cours"), impression_usine: imprimanteUsine(), documents_a_imprimer: docsAImprimer().length });
   }

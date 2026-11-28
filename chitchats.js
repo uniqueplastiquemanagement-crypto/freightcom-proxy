@@ -102,6 +102,10 @@ async function essaiTarifs() {
 // (un envoi déjà payé pour cette commande est repris, jamais racheté), garde-fou technique de 500 $.
 const ACHATS = () => (process.env.ACHATS_ACTIVES || "non").toLowerCase() === "oui";
 const GARDE = Math.min(1000, Number(process.env.GARDE_TECHNIQUE_DOLLARS || "500") || 500);
+// Plafond par étiquette (Alexandre, 28 nov. 2026 : « bloque la passerelle à 25 $ », « elle doit rejeter et informer ») : avant taxes
+// (frais d'affranchissement + assurance, sans la taxe fédérale). À 25 $ et plus : rien acheté, l'envoi non payé est supprimé.
+const PLAFOND_HT = Math.min(25, Number(process.env.PLAFOND_ETIQUETTE_HT || "25") || 25);
+const fmt2 = (v) => Number(v).toFixed(2).replace(".", ",");
 // Certification ACEUM-31102 (approuvée le 24 nov. 2026, valide jusqu'au 24 nov. 2027) : description et code EXACTS, sinon pas de franchise.
 const DOUANE = { description: "Plastic hair claw clips, recycled plastic body with metal spring", hs: "9615114000", origine: "CA" };
 // Les services américains (Select, Edge…) exigent le fabricant depuis la fin de l'exemption américaine (aide de Chit Chats, 29 oct. 2026).
@@ -220,6 +224,12 @@ async function acheterCommande(cmd, { essai = false } = {}) {
   const v = await creerNonPaye(envoi);
   const t = choisirTarif(v.tarifs, !!cmd.express);
   const base = { tarifs: v.tarifs.map((x) => ({ service: x.service, montant: x.montant, delai: x.delai })) };
+  const htChoisi = t ? Math.round((t.montant - (t.taxe || 0)) * 100) / 100 : null;
+  if (!essai && t && t.montant > 0 && t.montant <= GARDE && !(htChoisi < PLAFOND_HT)) {
+    let suppression = null; try { suppression = await supprimer(v.id); } catch (e) { suppression = { supprime: false }; }
+    return Object.assign({ statut: "saute", plafond: true, plafond_ht: PLAFOND_HT, montant_ht: htChoisi, montant_ttc: t.montant, service: t.service, suppression,
+      raison: `étiquette REFUSÉE : Chit Chats ${t.service || ""} à ${fmt2(htChoisi)} $ avant taxes (${fmt2(t.montant)} $ taxes incluses), plafond de ${PLAFOND_HT} $ ; rien acheté. Demander à Alexandre.` }, base);
+  }
   if (essai || !t || !(t.montant > 0) || t.montant > GARDE) {
     let suppression = null; try { suppression = await supprimer(v.id); } catch (e) { suppression = { supprime: false }; }
     if (essai) return Object.assign({ statut: "essai", choisi: t ? { service: t.service, postage_type: t.postage_type, montant: t.montant, delai: t.delai } : null, envoi: { pays: envoi.country_code, boite: `${envoi.size_x}x${envoi.size_y}x${envoi.size_z}`, poids_g: envoi.weight, valeur_cad: envoi.value, pinces: envoi.line_items[0].quantity }, suppression }, base);
