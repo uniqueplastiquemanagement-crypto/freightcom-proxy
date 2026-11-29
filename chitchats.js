@@ -322,4 +322,21 @@ async function bac() {
     plus_ancien: envois.map((c) => c.achete_le).filter(Boolean).sort()[0] || null, lu_a: new Date().toISOString() };
 }
 
-module.exports = { configure, etatPublic, etat, appel, creerNonPaye, supprimer, essaiTarifs, acheterCommande, essaiGrille, bac, _test: { envoiCommande, choisirTarif, joursMax, DOUANE, vueColis, grandeBoite } };
+// 1.10.1 (28 nov. 2026) : numéros de suivi Chit Chats de commandes déjà achetées, pour les traiter dans Shopify.
+// Lecture seulement : aucun achat, aucune suppression ; ni nom ni adresse dans la réponse.
+async function suivis(nos) {
+  if (!configure()) return { configure: false, commandes: [] };
+  const liste = [...new Set((nos || []).map(String))].filter((n) => /^\d{3,10}$/.test(n)).slice(0, 50);
+  const commandes = [];
+  for (const no of liste) {
+    let envois = [];
+    try { envois = await envoisDeLaCommande(no); } catch (e) { commandes.push({ no, erreur: String((e && e.message) || e).slice(0, 160) }); continue; }
+    commandes.push({ no, envois: envois.map((s) => ({ shipment_id: "CC-" + String(s.id), statut: String(s.status || "").slice(0, 40),
+      service: String(s.postage_description || s.postage_type || "").slice(0, 80),
+      suivi: s.carrier_tracking_code || s.tracking_code || String(s.id), suivi_transporteur: !!(s.carrier_tracking_code || s.tracking_code),
+      tracking_url: s.tracking_url || `https://chitchats.com/tracking/${s.id}`, cree_le: String(s.created_at || "").slice(0, 25) || null })) });
+  }
+  return { configure: true, commandes, lu_a: new Date().toISOString() };
+}
+
+module.exports = { configure, etatPublic, etat, appel, creerNonPaye, supprimer, essaiTarifs, acheterCommande, essaiGrille, bac, suivis, _test: { envoiCommande, choisirTarif, joursMax, DOUANE, vueColis, grandeBoite } };
