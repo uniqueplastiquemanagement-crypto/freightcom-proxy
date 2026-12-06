@@ -37,7 +37,7 @@ const { M, erreurMoteur, SHOP, appShopify, shopify, REQ_COMMANDES, cpNorm, maint
 let PDFDocument = null;
 try { ({ PDFDocument } = require("pdf-lib")); } catch { /* signalé par l'outil etat */ }
 
-const VERSION = "1.10.1";
+const VERSION = "1.11.0";
 const PORT = process.env.PORT || 10000;
 const PROXY_KEY = process.env.PROXY_KEY || "";
 const ENV = (process.env.FREIGHTCOM_ENV || "test").toLowerCase();
@@ -281,6 +281,46 @@ function texteRefus(transp, service, ht, ttc) {
 }
 
 // ---------- Hors Canada : Chit Chats (24 nov. 2026) ----------
+// Valeur déclarée à Chit Chats (douane hors Canada, assurance au Canada) : sous-total de la commande en $ CA.
+async function valeurCommande(c) {
+  try {
+    const d = await shopify("query($id: ID!) { order(id: $id) { currentSubtotalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 50) { nodes { originalTotalSet { shopMoney { amount currencyCode } } } } } }", { id: c.id });
+    const m = d && d.order && d.order.currentSubtotalPriceSet && d.order.currentSubtotalPriceSet.shopMoney;
+    if (!m || String(m.currencyCode || "CAD").toUpperCase() !== "CAD") throw new Error("devise");
+    let valeur = Number(m.amount);
+    // Commande provisoire à 0 $ (remplacement, cadeau ; 25 nov. 2026) : la douane prend le prix courant des articles, avant le rabais.
+    if (!(valeur > 0)) valeur = ((d.order.lineItems && d.order.lineItems.nodes) || []).reduce((t, l) => { const x = l.originalTotalSet && l.originalTotalSet.shopMoney; return t + (x && String(x.currencyCode || "CAD").toUpperCase() === "CAD" ? Number(x.amount) || 0 : 0); }, 0);
+    if (!(valeur > 0)) return { erreur: "valeur de la commande à 0 $ dans Shopify (douane) : à faire à la main dans Chit Chats" };
+    return { valeur };
+  } catch (e) { return { erreur: "valeur de la commande illisible dans Shopify (douane) : rien n'est acheté" }; }
+}
+
+// ---------- Canada hors Québec : Chit Chats quand il est moins cher (1.11.0, Alexandre, 4 déc. 2026) ----------
+// « on va changer le poste d'expédition pour mettre ses tarifs » : étude du 4 déc. (1 658 RTA × 4 colis), Chit Chats Select coûte
+// environ la moitié de Freightcom hors Québec. Au Québec, rien ne change (Freightcom, ramassé chaque jour). Seulement le B2C d'une
+// seule boîte, client sans service rapide payé (Chit Chats attend le ramassage Canpar). Le moins cher avant taxes gagne : Chit Chats
+// n'achète que s'il bat Freightcom (et l'estimation Shopify) ; sinon l'envoi non payé est supprimé et le chemin habituel continue.
+function horsQuebec(c, p) {
+  const a = (c && c.shippingAddress) || {};
+  return a.countryCodeV2 === "CA" && /^[A-Z]{2}$/.test(String(a.provinceCode || "")) && String(a.provinceCode) !== "QC"
+    && !!p && p.segment !== "B2B" && !p.express && !!p.boite && Array.isArray(p.colis) && p.colis.length === 1;
+}
+async function chitchatsCanada(c, p, no, battre, { essai = false } = {}) {
+  const a = c.shippingAddress || {};
+  if (!chitchats.configure()) return rien("Chit Chats pas configuré dans Render");
+  if (!a.address1 || !a.city || !a.zip) return rien("adresse incomplète pour Chit Chats (rue, ville ou code postal)");
+  const val = await valeurCommande(c);
+  if (val.erreur) return rien(val.erreur);
+  const base = { plateforme: "chitchats", boite: p.boite.nom, poids_lb: p.poids_lb, boite_choisie: !!p.boite_choisie, pays: "CA" };
+  try {
+    const r = await chitchats.acheterCommande({ no, adresse: a, colis: p.colis[0], valeur_cad: val.valeur, nb_pinces: Math.max(1, Number(p.nb_pinces) || 0), express: false }, { essai, battre });
+    return Object.assign({ transporteur: null, service: null, montant_ttc: null, suivi: null, tracking_url: null, shipment_id: null, pages: 0 }, base, r);
+  } catch (e) {
+    // Erreur en cours de route (l'achat a peut-être eu lieu) : pas de repli sur Freightcom, pour ne jamais payer deux étiquettes.
+    return erreur("Chit Chats : " + String((e && e.message) || e).slice(0, 200) + " ; vérifier dans Chit Chats avant de relancer", base);
+  }
+}
+
 // Codes du plan qui ne bloquent pas un envoi Chit Chats : HORS_CANADA (c'est le but), ADRESSE (le moteur exige une province, absente dans
 // bien des pays : l'adresse est revérifiée ici), CODE_POSTAL (format canadien seulement) et les raisons déjà permises au Canada.
 const CODES_HORS_CANADA_OK = new Set(["HORS_CANADA", "ADRESSE", "CODE_POSTAL", ...RAISONS_PERMISES]);
@@ -296,16 +336,9 @@ async function horsCanada(c, p, no, { essai = false, achatsPermis = false } = {}
   if (!p.boite || !Array.isArray(p.colis) || p.colis.length !== 1) return rien("international en plusieurs boîtes : à faire à la main dans Chit Chats");
   if ((Number(p.nb_cannes) || 0) > 0 || (Number(p.presentoirs) || 0) > 0) return rien("international avec autre chose que des pinces (présentoir, cannes) : à faire à la main (douane)");
   if (!chitchats.configure()) return rien("Chit Chats pas configuré dans Render");
-  let valeur = null;
-  try {
-    const d = await shopify("query($id: ID!) { order(id: $id) { currentSubtotalPriceSet { shopMoney { amount currencyCode } } lineItems(first: 50) { nodes { originalTotalSet { shopMoney { amount currencyCode } } } } } }", { id: c.id });
-    const m = d && d.order && d.order.currentSubtotalPriceSet && d.order.currentSubtotalPriceSet.shopMoney;
-    if (!m || String(m.currencyCode || "CAD").toUpperCase() !== "CAD") throw new Error("devise");
-    valeur = Number(m.amount);
-    // Commande provisoire à 0 $ (remplacement, cadeau ; 25 nov. 2026) : la douane prend le prix courant des articles, avant le rabais.
-    if (!(valeur > 0)) valeur = ((d.order.lineItems && d.order.lineItems.nodes) || []).reduce((t, l) => { const x = l.originalTotalSet && l.originalTotalSet.shopMoney; return t + (x && String(x.currencyCode || "CAD").toUpperCase() === "CAD" ? Number(x.amount) || 0 : 0); }, 0);
-    if (!(valeur > 0)) return erreur("valeur de la commande à 0 $ dans Shopify (douane) : à faire à la main dans Chit Chats");
-  } catch (e) { return erreur("valeur de la commande illisible dans Shopify (douane) : rien n'est acheté"); }
+  const val = await valeurCommande(c);
+  if (val.erreur) return erreur(val.erreur);
+  const valeur = val.valeur;
   const base = { plateforme: "chitchats", boite: p.boite.nom, poids_lb: p.poids_lb, boite_choisie: !!p.boite_choisie, pays: a.countryCodeV2 };
   try {
     const r = await chitchats.acheterCommande({ no, adresse: a, colis: p.colis[0], valeur_cad: valeur, nb_pinces: p.nb_pinces, express: !!p.express }, { essai });
@@ -321,7 +354,11 @@ async function essaiChitChats(no) {
   const c = ((data && data.orders && data.orders.nodes) || []).find((o) => String(o.name || "").replace("#", "") === String(no));
   if (!c) return { ok: false, raison: "commande introuvable dans Shopify" };
   const p = M.planCommande(c, B.regleDepot);
-  if (!(p.raisons || []).some((r) => r.code === "HORS_CANADA")) return { ok: false, raison: "commande au Canada : pas pour Chit Chats" };
+  if (!(p.raisons || []).some((r) => r.code === "HORS_CANADA")) {
+    if (!horsQuebec(c, p)) return { ok: false, raison: "commande au Québec, B2B, en plusieurs boîtes ou avec un service rapide payé : pas pour Chit Chats" };
+    const rq = await chitchatsCanada(c, p, String(no), null, { essai: true });
+    return Object.assign({ ok: rq.statut === "essai", no: String(no), boite: p.boite ? p.boite.nom : null, poids_g: p.poids_g, pinces: p.nb_pinces }, rq);
+  }
   const r = await horsCanada(c, p, String(no), { essai: true });
   return Object.assign({ ok: r.statut === "essai", no: String(no), boite: p.boite ? p.boite.nom : null, poids_g: p.poids_g, pinces: p.nb_pinces }, r);
 }
@@ -423,6 +460,23 @@ async function traiterLot(l, regle) {
         shopify_estime_ht: estSh.ok ? estSh.montant : null,
         estimation: estSh.ok ? { table: estSh.table, approx: estSh.approx, borne: estSh.borne, marge: MARGE_ESTIMATION_CENTS(estSh.cents) / 100 } : { raison: estSh.raison } };
       const lien = `https://admin.shopify.com/store/${SHOP}/orders/${String(c.id).split("/").pop()}`;
+      // Canada hors Québec (1.11.0) : Chit Chats s'il est moins cher que Freightcom et que l'estimation Shopify (avant taxes).
+      if (horsQuebec(c, p)) {
+        const alt = [!bloquantes.length && retenu && Number(retenu.montant) > 0 ? Number(retenu.montant) : null, estSh.ok ? Number(estSh.montant) : null]
+          .filter((v) => Number.isFinite(v) && v > 0);
+        const rcc = await chitchatsCanada(c, p, no, alt.length ? Math.min(...alt) : null);
+        comparaison.chitchats_ht = Number.isFinite(rcc.montant_ht) ? rcc.montant_ht : null;
+        if (rcc.statut === "achete" || rcc.statut === "deja_achete" || rcc.plafond || rcc.statut === "erreur") {
+          const pdf = rcc.pdf; delete rcc.pdf;
+          if (pdf) { l.pdfs.push(pdf); rcc.pages = await pagesPdf(pdf); }
+          else if (rcc.statut === "achete" || rcc.statut === "deja_achete") rcc.raison = (rcc.raison ? rcc.raison + " ; " : "") + "étiquette achetée mais PDF non récupéré";
+          if (rcc.statut === "achete" && Number.isFinite(rcc.montant_ttc)) l.cout += rcc.montant_ttc;
+          if (rcc.plafond) { l.refusees = (l.refusees || 0) + 1; rcc.lien = lien; }
+          l.resultats[no] = Object.assign(rcc, { comparaison });
+          continue;
+        }
+        comparaison.chitchats = rcc.statut === "plus_cher" ? "plus cher" : String(rcc.raison || rcc.statut || "").slice(0, 160);
+      }
       // Shopify sur estimation : il bat le meilleur Freightcom admissible d'au moins la marge, ou Freightcom n'a rien d'admissible
       // (aucun tarif, ou aucun tarif rapide pour un client qui a payé un service rapide : l'estimation applique le même filtre).
       const fcRien = bloquantes.length > 0 || !retenu;
@@ -872,4 +926,4 @@ async function traiterImpression(req, res, chemin) {
 }
 
 
-module.exports = { traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, _test: { horsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };
+module.exports = { traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };

@@ -1,5 +1,6 @@
 "use strict";
-// Chit Chats (chitchats.com) : les colis vers les États-Unis (Alexandre, 24 nov. 2026 : « Toutes les colis aux US vont passer par là »).
+// Chit Chats (chitchats.com) : les colis vers les États-Unis (Alexandre, 24 nov. 2026 : « Toutes les colis aux US vont passer par là »),
+// le reste du monde, et depuis 1.11.0 le Canada hors Québec quand Chit Chats est moins cher (Alexandre, 4 déc. 2026).
 // Le bac à sable de Claude ne joint pas chitchats.com : tout passe par la passerelle, comme Freightcom.
 // Clés tapées par Alexandre dans Render : CHITCHATS_CLIENT_ID (numéro de client) et CHITCHATS_ACCESS_TOKEN (clé API).
 // Elles ne sont jamais renvoyées, affichées ni journalisées. API : https://chitchats.com/docs/api/v1
@@ -112,7 +113,8 @@ const DOUANE = { description: "Plastic hair claw clips, recycled plastic body wi
 const FABRICANT = { manufacturer_contact: "Unique Plastique inc.", manufacturer_street: "700 Rue Jean-Marchand", manufacturer_city: "Lévis",
   manufacturer_postal_code: "G6Y 9G6", manufacturer_province_code: "QC", manufacturer_country_code: "CA" };
 // Services avec suivi complet seulement (jamais Media Mail, Library Mail, ni les services sans suivi).
-const SERVICES_PERMIS = /^(chit_chats_(us_(select|edge|connect|courier)|international_(tracked|select))|usps_(ground_advantage|priority|express))$/;
+// Canada hors Québec (1.11.0, Alexandre, 4 déc. 2026) : Chit Chats Select et Chit Chats Canada Tracked (jamais Slim).
+const SERVICES_PERMIS = /^(chit_chats_(select|canada_tracked|us_(select|edge|connect|courier)|international_(tracked|select))|usps_(ground_advantage|priority|express))$/;
 const PAYES = new Set(["ready", "in_transit", "received", "released", "inducted", "resolved", "delivered", "exception", "postage_requested"]);
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 function joursMax(d) { const m = String(d || "").match(/(\d+)\s*[-–]\s*(\d+)/); if (m) return Number(m[2]); const n = String(d || "").match(/(\d+)/); return n ? Number(n[1]) : 99; }
@@ -173,7 +175,7 @@ function resultat(s, deja, t) {
   const n = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v) * 100) / 100 : null);
   return { statut: deja ? "deja_achete" : "achete", raison: deja ? "étiquette Chit Chats déjà achetée pour cette commande : aucune deuxième facture" : null,
     shipment_id: "CC-" + String(s.id), transporteur: "Chit Chats", service: (t && t.service) || String(s.postage_description || s.postage_type || "").slice(0, 80),
-    montant_ttc: n(s.payment_amount) ?? (t ? t.montant : null), delai: t ? t.delai : null,
+    montant_ttc: n(s.payment_amount) ?? (t ? t.montant : null), montant_ht: t && Number.isFinite(t.montant) ? Math.round((t.montant - (t.taxe || 0)) * 100) / 100 : null, delai: t ? t.delai : null,
     // Sans numéro du transporteur (pas encore donné par Chit Chats), le numéro d'envoi Chit Chats sert de suivi : sa page de suivi marche.
     suivi: s.carrier_tracking_code || s.tracking_code || String(s.id), tracking_url: s.tracking_url || `https://chitchats.com/tracking/${s.id}` };
 }
@@ -207,7 +209,9 @@ async function ajouterAuLot(id) {
   } catch (e) { return { lot: null, note: "lot du jour : " + String((e && e.message) || e).slice(0, 120) }; }
 }
 // essai = true : crée l'envoi non payé, choisit le tarif, puis le SUPPRIME (rien n'est acheté).
-async function acheterCommande(cmd, { essai = false } = {}) {
+// battre (1.11.0, Canada hors Québec) : prix avant taxes de la meilleure autre étiquette (Freightcom, estimation Shopify). Chit Chats
+// n'achète que s'il est moins cher ; sinon l'envoi non payé est supprimé et le résultat est « plus_cher » (le connecteur prend l'autre).
+async function acheterCommande(cmd, { essai = false, battre = null } = {}) {
   if (!configure()) return { statut: "saute", raison: "Chit Chats pas configuré dans Render" };
   if (!essai && !ACHATS()) return { statut: "saute", raison: "achats désactivés (ACHATS_ACTIVES)" };
   const ex = await envoisDeLaCommande(cmd.no);
@@ -225,6 +229,12 @@ async function acheterCommande(cmd, { essai = false } = {}) {
   const t = choisirTarif(v.tarifs, !!cmd.express);
   const base = { tarifs: v.tarifs.map((x) => ({ service: x.service, montant: x.montant, delai: x.delai })) };
   const htChoisi = t ? Math.round((t.montant - (t.taxe || 0)) * 100) / 100 : null;
+  const aBattre = Number.isFinite(Number(battre)) && Number(battre) > 0 ? Math.round(Number(battre) * 100) / 100 : null;
+  if (aBattre != null && t && t.montant > 0 && !(htChoisi < aBattre)) {
+    let suppression = null; try { suppression = await supprimer(v.id); } catch (e) { suppression = { supprime: false }; }
+    return Object.assign({ statut: "plus_cher", montant_ht: htChoisi, montant_ttc: t.montant, service: t.service, delai: t.delai, suppression,
+      raison: `Chit Chats ${t.service || ""} à ${fmt2(htChoisi)} $ avant taxes : pas moins cher que l'autre étiquette (${fmt2(aBattre)} $)` }, base);
+  }
   if (!essai && t && t.montant > 0 && t.montant <= GARDE && !(htChoisi < PLAFOND_HT)) {
     let suppression = null; try { suppression = await supprimer(v.id); } catch (e) { suppression = { supprime: false }; }
     return Object.assign({ statut: "saute", plafond: true, plafond_ht: PLAFOND_HT, montant_ht: htChoisi, montant_ttc: t.montant, service: t.service, suppression,
@@ -232,7 +242,7 @@ async function acheterCommande(cmd, { essai = false } = {}) {
   }
   if (essai || !t || !(t.montant > 0) || t.montant > GARDE) {
     let suppression = null; try { suppression = await supprimer(v.id); } catch (e) { suppression = { supprime: false }; }
-    if (essai) return Object.assign({ statut: "essai", choisi: t ? { service: t.service, postage_type: t.postage_type, montant: t.montant, delai: t.delai } : null, envoi: { pays: envoi.country_code, boite: `${envoi.size_x}x${envoi.size_y}x${envoi.size_z}`, poids_g: envoi.weight, valeur_cad: envoi.value, pinces: envoi.line_items[0].quantity }, suppression }, base);
+    if (essai) return Object.assign({ statut: "essai", choisi: t ? { service: t.service, postage_type: t.postage_type, montant: t.montant, montant_ht: htChoisi, delai: t.delai } : null, envoi: { pays: envoi.country_code, boite: `${envoi.size_x}x${envoi.size_y}x${envoi.size_z}`, poids_g: envoi.weight, valeur_cad: envoi.value, pinces: envoi.line_items[0].quantity }, suppression }, base);
     return Object.assign({ statut: "saute", raison: !t ? `aucun service Chit Chats avec suivi pour ${envoi.country_code}` : `prix anormal (${t.montant} $ ; garde-fou de ${GARDE} $) : à vérifier` }, base);
   }
   const rb = await appel("PATCH", `/shipments/${v.id}/buy`, { postage_type: t.postage_type });
