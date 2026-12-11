@@ -37,7 +37,7 @@ const { M, erreurMoteur, SHOP, appShopify, shopify, REQ_COMMANDES, cpNorm, maint
 let PDFDocument = null;
 try { ({ PDFDocument } = require("pdf-lib")); } catch { /* signalé par l'outil etat */ }
 
-const VERSION = "1.11.0";
+const VERSION = "1.12.0";
 const PORT = process.env.PORT || 10000;
 const PROXY_KEY = process.env.PROXY_KEY || "";
 const ENV = (process.env.FREIGHTCOM_ENV || "test").toLowerCase();
@@ -871,6 +871,30 @@ async function recevoirDocument(args) {
   }
   return vueDoc(d);
 }
+// 1.12.0 : imprimer à l'usine, avec confirmation, l'étiquette Chit Chats déjà payée de commandes (10 au plus). Chaque PDF devient un
+// document « etiquettes » de la file (pages 4×6 seulement, sinon refusé) ; le PC l'imprime et le confirme (etat_impression).
+// Remplace le dépôt dans Téléchargements par Claude in Chrome, qui n'a jamais rien confirmé (étiquettes jamais sorties, 8-10 déc. 2026).
+async function imprimerChitChats(nos) {
+  const liste = [...new Set((nos || []).map(String))].filter((n) => /^\d{3,10}$/.test(n)).slice(0, 10);
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(new Date()).map((x) => [x.type, x.value]));
+  const base = `D${p.year}${p.month}${p.day}-${p.hour}${p.minute}${p.second}-`;
+  const pris = new Set(), res = [];
+  for (const no of liste) {
+    let r;
+    try { r = await chitchats.etiquettePayee(no); } catch (e) { res.push({ no, statut: "erreur", raison: String((e && e.message) || e).slice(0, 200) }); continue; }
+    const { pdf, ...vue } = r;
+    if (!pdf) { res.push(vue); continue; }
+    let suffixe = "c" + no.slice(-3); for (let k = 0; pris.has(suffixe) || docs.has(base + suffixe); k++) suffixe = "c" + String(k).padStart(3, "0").slice(-3);
+    pris.add(suffixe);
+    const doc_id = base + suffixe, b64 = pdf.toString("base64"), n = Math.ceil(b64.length / DOC_PARTIE_MAX);
+    try {
+      let v = null;
+      for (let i = 0; i < n; i++) v = await recevoirDocument({ doc_id, type: "etiquettes", partie: i, parties: n, base64: b64.slice(i * DOC_PARTIE_MAX, (i + 1) * DOC_PARTIE_MAX) });
+      res.push(Object.assign(vue, { statut: "depose", doc_id, pages: v && v.pages != null ? v.pages : (docs.get(doc_id) || {}).pages || null, octets: pdf.length }));
+    } catch (e) { res.push(Object.assign(vue, { statut: "refuse", raison: String((e && e.message) || e).slice(0, 200) })); }
+  }
+  return { imprimante_usine: imprimanteUsine(), commandes: res };
+}
 function imprimanteUsine() {
   return { en_ligne: !!impressionVu && Date.now() - impressionVu < IMPRESSION_EN_LIGNE_MS, vu_a: impressionVu ? new Date(impressionVu).toISOString() : null,
     session_active_vue_a: sessionActiveVue ? new Date(sessionActiveVue).toISOString() : null, programme: versionPc };
@@ -926,4 +950,4 @@ async function traiterImpression(req, res, chemin) {
 }
 
 
-module.exports = { traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };
+module.exports = { traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, imprimerChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };

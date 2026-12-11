@@ -334,6 +334,18 @@ async function bac() {
 
 // 1.10.1 (28 nov. 2026) : numéros de suivi Chit Chats de commandes déjà achetées, pour les traiter dans Shopify.
 // Lecture seulement : aucun achat, aucune suppression ; ni nom ni adresse dans la réponse.
+// 1.12.0 (Alexandre, 10 déc. 2026 : étiquettes Chit Chats « faites » mais jamais sorties à l'usine) : l'étiquette PAYÉE la plus
+// récente d'une commande et son PDF, pour la file d'impression confirmée de l'usine. Lecture seulement : rien n'est acheté.
+async function etiquettePayee(no) {
+  if (!configure()) return { no: String(no), statut: "saute", raison: "Chit Chats pas configuré dans Render" };
+  const payes = (await envoisDeLaCommande(no)).filter((s) => PAYES.has(String(s.status)) && String(s.status) !== "postage_requested")
+    .sort((x, y) => String(y.created_at || "").localeCompare(String(x.created_at || "")));
+  if (!payes.length) return { no: String(no), statut: "aucune", raison: "aucune étiquette Chit Chats payée pour cette commande" };
+  const s = payes[0];
+  const pdf = await etiquettePdf(s);
+  return { no: String(no), statut: pdf ? "pdf" : "pdf_introuvable", shipment_id: "CC-" + String(s.id), etat: String(s.status || "").slice(0, 40),
+    suivi: s.carrier_tracking_code || s.tracking_code || String(s.id), autres_payees: payes.length - 1, pdf };
+}
 async function suivis(nos) {
   if (!configure()) return { configure: false, commandes: [] };
   const liste = [...new Set((nos || []).map(String))].filter((n) => /^\d{3,10}$/.test(n)).slice(0, 50);
@@ -349,4 +361,4 @@ async function suivis(nos) {
   return { configure: true, commandes, lu_a: new Date().toISOString() };
 }
 
-module.exports = { configure, etatPublic, etat, appel, creerNonPaye, supprimer, essaiTarifs, acheterCommande, essaiGrille, bac, suivis, _test: { envoiCommande, choisirTarif, joursMax, DOUANE, vueColis, grandeBoite } };
+module.exports = { configure, etatPublic, etat, appel, creerNonPaye, supprimer, essaiTarifs, acheterCommande, essaiGrille, bac, suivis, etiquettePayee, _test: { envoiCommande, choisirTarif, joursMax, DOUANE, vueColis, grandeBoite } };

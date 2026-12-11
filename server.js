@@ -344,6 +344,13 @@ async function traiterRequete(req, res) {
     if (!/^\d{3,10}(,\d{3,10}){0,49}$/.test(q)) return send(400, { error: "commandes=12345,12346 (50 au plus, chiffres seulement)" });
     try { return send(200, await chitchats.suivis(q.split(","))); } catch (e) { return send(502, { error: "suivis Chit Chats : " + String((e && e.message) || e).slice(0, 200) }); }
   }
+  // 1.12.0 : imprimer à l'usine (file confirmée) l'étiquette Chit Chats déjà payée de commandes. {"commandes": ["14139", …]} (10 au plus).
+  if (path === "/chitchats/imprimer" && req.method === "POST" && !estMagasinage) {
+    let corps = ""; for await (const morceau of req) { corps += morceau; if (corps.length > 2048) return send(413, { error: "corps trop gros" }); }
+    let nos = null; try { nos = JSON.parse(corps || "{}").commandes; } catch { return send(400, { error: "JSON invalide" }); }
+    if (!Array.isArray(nos) || !nos.length || nos.length > 10 || !nos.every((n) => /^\d{3,10}$/.test(String(n)))) return send(400, { error: "commandes : 1 à 10 numéros (chiffres seulement)" });
+    try { return send(200, await connecteur.imprimerChitChats(nos)); } catch (e) { return send(502, { error: "impression Chit Chats : " + String((e && e.message) || e).slice(0, 200) }); }
+  }
   // Grille de tarifs par région (24 nov. 2026) : envois non payés créés puis supprimés, jamais d'achat. {"cas": [...]} (40 au plus).
   if (path === "/chitchats/essai-grille" && req.method === "POST" && !estMagasinage) {
     let corps = ""; for await (const morceau of req) { corps += morceau; if (corps.length > 20000) return send(413, { error: "corps trop gros" }); }
