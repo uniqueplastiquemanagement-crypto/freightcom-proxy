@@ -21,7 +21,7 @@ const crypto = require("crypto");
 const B = require("./base");
 
 const SKUS = new Set(["PIN-LIVE-M", "PIN-LIVE-G"]);
-const DEBUT = Date.parse("2026-12-18T22:00:00Z");   // 18 déc. 2026, 17 h, heure de Toronto (UTC-5)
+const DEBUT = Date.parse("2026-12-18T21:00:00Z");   // 18 déc. 2026, 16 h, heure de Toronto (UTC-5) : avancé de 17 h à 16 h pour l'essai d'Alexandre (demande de 16 h 00)
 const FIN = Date.parse("2026-12-19T02:30:00Z");     // 18 déc. 2026, 21 h 30, heure de Toronto
 const INTERVALLE = Math.max(20e3, Number(process.env.LIVE_INTERVALLE_MS || 60e3));
 const BOITE = "9x6x2";
@@ -49,7 +49,7 @@ function etatTexte(t = Date.now()) {
   if (ARRET_RENDER) return "arrêté (LIVE_ARRET=oui sur Render)";
   if (E.arret_shopify) return `arrêté (étiquette « ${ETIQUETTE_ARRET} » sur le produit du live dans Shopify)`;
   if (E.arret_manuel) return "arrêté (interrupteur)";
-  if (t < DEBUT) return "prêt : démarre à 17 h";
+  if (t < DEBUT) return "prêt : démarre à 16 h";
   if (t > FIN + 3 * 60e3) return "terminé (21 h 30)";
   return "en marche";
 }
