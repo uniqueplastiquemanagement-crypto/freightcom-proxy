@@ -26,6 +26,7 @@ const FIN = Date.parse("2026-12-19T02:30:00Z");     // 18 déc. 2026, 21 h 30, h
 const INTERVALLE = Math.max(20e3, Number(process.env.LIVE_INTERVALLE_MS || 60e3));
 const BOITE = "9x6x2";
 const MAX_LOT = 15, MAX_ESSAIS = 3;
+const PRODUIT_LIVE = "gid://shopify/Product/15582314332452", ETIQUETTE_ARRET = "stop-etiquettes";
 const ARRET_RENDER = /^(oui|1|true)$/i.test(String(process.env.LIVE_ARRET || "").trim());
 
 const REQ_LIVE = `query($q: String!, $after: String) { orders(first: 100, after: $after, query: $q, sortKey: CREATED_AT) {
@@ -35,7 +36,7 @@ const REQ_LIVE = `query($q: String!, $after: String) { orders(first: 100, after:
 
 let C = null;   // connecteur (injecté par server.js : évite un require circulaire)
 const E = {
-  arret_manuel: false, arret_a: null, reprise_a: null,
+  arret_manuel: false, arret_shopify: false, essai_demarrage: null, arret_a: null, reprise_a: null,
   derniere_lecture: null, prochaine_lecture: null, erreur: null, lecture_en_cours: false,
   commandes: new Map(),   // no -> { statut, cree_le, raison, essais, lot, transporteur, service, montant_ht, montant_ttc, suivi, tracking_url, shipment_id, boite, pages, plateforme }
   lots: [],               // [{ lot_id, commandes, debut_a, fin_a, statut, pages, cout_total_ttc, imprime_usine }]
@@ -43,9 +44,10 @@ const E = {
 const journal = (t) => console.log(new Date().toISOString(), "LIVE", t);
 
 function dansFenetre(t = Date.now()) { return t >= DEBUT && t <= FIN + 3 * 60e3; }   // 3 min de grâce pour lire les commandes de 21 h 29
-function actif(t = Date.now()) { return !ARRET_RENDER && !E.arret_manuel && dansFenetre(t); }
+function actif(t = Date.now()) { return !ARRET_RENDER && !E.arret_manuel && !E.arret_shopify && dansFenetre(t); }
 function etatTexte(t = Date.now()) {
   if (ARRET_RENDER) return "arrêté (LIVE_ARRET=oui sur Render)";
+  if (E.arret_shopify) return `arrêté (étiquette « ${ETIQUETTE_ARRET} » sur le produit du live dans Shopify)`;
   if (E.arret_manuel) return "arrêté (interrupteur)";
   if (t < DEBUT) return "prêt : démarre à 17 h";
   if (t > FIN + 3 * 60e3) return "terminé (21 h 30)";
@@ -150,6 +152,14 @@ async function suivreLot(lot) {
 
 async function cycle() {
   if (E.lecture_en_cours || lotEnCours) return;
+  if (!dansFenetre() || ARRET_RENDER || E.arret_manuel) return;
+  // Interrupteur dans Shopify (1.13.1) : l'étiquette « stop-etiquettes » sur le produit du live arrête tout, même après un redémarrage.
+  try {
+    const d = await B.shopify("query($id: ID!) { product(id: $id) { tags } }", { id: PRODUIT_LIVE });
+    const arret = ((d && d.product && d.product.tags) || []).some((t) => String(t).trim().toLowerCase() === ETIQUETTE_ARRET);
+    if (arret !== E.arret_shopify) journal(arret ? "ARRÊT : étiquette stop-etiquettes dans Shopify" : "REPRISE : étiquette stop-etiquettes retirée");
+    E.arret_shopify = arret;
+  } catch (e) { E.erreur = "interrupteur Shopify illisible : on n'achète pas"; return; }
   if (!actif()) return;
   if (!C || !B.appShopify() || !B.regleDepot) { E.erreur = "passerelle pas prête (app Shopify ou règle des boîtes)"; return; }
   E.lecture_en_cours = true;
@@ -192,6 +202,18 @@ function demarrer(connecteur) {
   const tic = () => { E.prochaine_lecture = new Date(Date.now() + INTERVALLE).toISOString(); cycle().catch(() => {}); };
   minuterie = setInterval(tic, INTERVALLE);
   setTimeout(tic, 5000);
+  // Essai sans achat au démarrage, avant le live (1.13.1) : 3 commandes payées récentes au Canada, boîte du live, tarifs en direct.
+  // Le résultat (sans numéro ni nom) est dans /health → live.essai_demarrage.
+  if (Date.now() < DEBUT) setTimeout(async () => {
+    try {
+      const d = await B.shopify("{ orders(first: 15, sortKey: CREATED_AT, reverse: true, query: \"financial_status:paid fulfillment_status:unfulfilled\") { nodes { name shippingAddress { countryCodeV2 } } } }", {});
+      const nos = ((d && d.orders && d.orders.nodes) || []).filter((o) => o.shippingAddress && o.shippingAddress.countryCodeV2 === "CA").slice(0, 3).map((o) => String(o.name).replace("#", ""));
+      const r = await essai(nos);
+      E.essai_demarrage = { le: new Date().toISOString(), resultats: r.commandes.map((x) => ({ province: x.province, boite: x.boite, poids_lb: x.poids_lb, pinces: x.pinces ? (x.pinces.P || 0) + (x.pinces.M || 0) + (x.pinces.G || 0) : null,
+        retenu: x.retenu ? `${x.retenu.transporteur} · ${x.retenu.avant_taxes} $ avant taxes · ${x.retenu.taxes_incluses} $ TTC` : null, sous_plafond: x.retenu ? x.retenu.sous_plafond_25 : null, erreur: x.erreur || null, achat: "aucun" })) };
+      journal("essai sans achat au démarrage : " + E.essai_demarrage.resultats.map((x) => `${x.province} ${x.boite} ${x.retenu || x.erreur}`).join(" | "));
+    } catch (e) { E.essai_demarrage = { le: new Date().toISOString(), erreur: String((e && e.message) || e).slice(0, 160) }; }
+  }, 20000);
   journal(`étiquettes du live : ${etatTexte()} (${ARRET_RENDER ? "LIVE_ARRET=oui" : "interrupteur ouvert"})`);
 }
 
@@ -202,7 +224,7 @@ function compter() {
 }
 function etatPublic() {
   const n = compter();
-  return { etat: etatTexte(), debut: new Date(DEBUT).toISOString(), fin: new Date(FIN).toISOString(), commandes: E.commandes.size, achetees: (n.achetee || 0) + (n.deja_achetee || 0), au_lot: (n.au_lot || 0) + (n.refusee_plafond || 0), derniere_lecture: E.derniere_lecture };
+  return { lots: E.lots.slice(-100).map((l) => l.lot_id), essai_demarrage: E.essai_demarrage, etat: etatTexte(), debut: new Date(DEBUT).toISOString(), fin: new Date(FIN).toISOString(), commandes: E.commandes.size, achetees: (n.achetee || 0) + (n.deja_achetee || 0), au_lot: (n.au_lot || 0) + (n.refusee_plafond || 0), derniere_lecture: E.derniere_lecture };
 }
 function etatComplet() {
   const cout = E.lots.reduce((s, l) => s + (Number(l.cout_total_ttc) || 0), 0);
