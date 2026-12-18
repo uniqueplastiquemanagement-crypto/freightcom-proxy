@@ -37,7 +37,7 @@ const { M, erreurMoteur, SHOP, appShopify, shopify, REQ_COMMANDES, cpNorm, maint
 let PDFDocument = null;
 try { ({ PDFDocument } = require("pdf-lib")); } catch { /* signalé par l'outil etat */ }
 
-const VERSION = "1.12.0";
+const VERSION = "1.13.0";
 const PORT = process.env.PORT || 10000;
 const PROXY_KEY = process.env.PROXY_KEY || "";
 const ENV = (process.env.FREIGHTCOM_ENV || "test").toLowerCase();
@@ -468,7 +468,9 @@ async function traiterLot(l, regle) {
         comparaison.chitchats_ht = Number.isFinite(rcc.montant_ht) ? rcc.montant_ht : null;
         if (rcc.statut === "achete" || rcc.statut === "deja_achete" || rcc.plafond || rcc.statut === "erreur") {
           const pdf = rcc.pdf; delete rcc.pdf;
-          if (pdf) { l.pdfs.push(pdf); rcc.pages = await pagesPdf(pdf); }
+          // Lot du live (1.13.0) : une étiquette déjà achetée (passerelle redémarrée, commande relue) n'est jamais réimprimée.
+          if (pdf && l.live && rcc.statut === "deja_achete") rcc.raison = (rcc.raison ? rcc.raison + " ; " : "") + "déjà achetée : pas réimprimée";
+          else if (pdf) { l.pdfs.push(pdf); rcc.pages = await pagesPdf(pdf); }
           else if (rcc.statut === "achete" || rcc.statut === "deja_achete") rcc.raison = (rcc.raison ? rcc.raison + " ; " : "") + "étiquette achetée mais PDF non récupéré";
           if (rcc.statut === "achete" && Number.isFinite(rcc.montant_ttc)) l.cout += rcc.montant_ttc;
           if (rcc.plafond) { l.refusees = (l.refusees || 0) + 1; rcc.lien = lien; }
@@ -555,7 +557,11 @@ async function traiterLot(l, regle) {
       const r5 = env ? await passerelle("GET", `/shipment/${sid}/etiquette`, { brut: true }) : null;
       // pages = nombre de pages de CETTE étiquette (une par colis : un B2B en 2 cartons en a 2). Le Poste s'en sert pour retrouver
       // l'étiquette d'une commande dans le PDF du lot (réimpression d'une seule étiquette, onglet « Historique des étiquettes »).
-      if (r5 && r5.status === 200 && r5.buf.subarray(0, 5).toString("latin1") === "%PDF-") { l.pdfs.push(r5.buf); res.pages = await pagesPdf(r5.buf); }
+      if (r5 && r5.status === 200 && r5.buf.subarray(0, 5).toString("latin1") === "%PDF-") {
+        // Lot du live (1.13.0) : une étiquette déjà achetée n'est jamais réimprimée (elle l'a été au premier achat).
+        if (l.live && deja) res.raison = (res.raison ? res.raison + " ; " : "") + "déjà achetée : pas réimprimée";
+        else { l.pdfs.push(r5.buf); res.pages = await pagesPdf(r5.buf); }
+      }
       else res.raison = (res.raison ? res.raison + " ; " : "") + "étiquette achetée mais PDF non récupéré";
       l.resultats[no] = res;
     }
@@ -641,6 +647,16 @@ const OUTILS = [
   { name: "bac_chitchats", description: "Colis Chit Chats payés que Chit Chats n'a pas encore reçus (le bac de l'usine) : nombre, poids total, grande boîte suggérée pour le ramassage Canpar. Lecture seulement : ne réserve rien et n'achète rien.",
     annotations: { title: "Bac Chit Chats", readOnlyHint: true, openWorldHint: true },
     inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+  // 1.13.0 (18 déc. 2026) : étiquettes automatiques du live TikTok (live.js). Lecture, essai sans achat, interrupteur.
+  { name: "live_etat", description: "Étiquettes automatiques du live TikTok du 18 déc. 2026 (17 h à 21 h 30, heure de Toronto) : état (en marche, arrêté, terminé), commandes du live vues, étiquettes achetées, laissées au lot, lots et impression à l'usine ; adresse de la page d'interrupteur d'Alexandre. Lecture seulement, sans nom ni adresse.",
+    annotations: { title: "Live : état des étiquettes", readOnlyHint: true, openWorldHint: false },
+    inputSchema: { type: "object", additionalProperties: false, properties: {} } },
+  { name: "live_essai", description: "Essai SANS ACHAT des étiquettes du live sur de vraies commandes (1 à 5) : boîte retenue (9x6x2 si les pinces y entrent, sinon la boîte de la règle), poids, tarifs Freightcom en direct et le moins cher avant taxes. N'achète rien, n'écrit rien.",
+    annotations: { title: "Live : essai sans achat", readOnlyHint: true, openWorldHint: true },
+    inputSchema: { type: "object", additionalProperties: false, required: ["commandes"], properties: { commandes: { type: "array", minItems: 1, maxItems: 5, items: { type: "string", pattern: "^\\d{3,7}$" } } } } },
+  { name: "live_interrupteur", description: "Arrête ou reprend les étiquettes automatiques du live (seulement sur demande d'Alexandre). Arrêter : plus aucun achat automatique ; reprendre : les achats reprennent, seulement de 17 h à 21 h 30 le 18 déc. 2026.",
+    annotations: { title: "Live : arrêter ou reprendre", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: { type: "object", additionalProperties: false, required: ["action"], properties: { action: { type: "string", enum: ["arreter", "reprendre"] } } } },
   { name: "etat", description: "Réglages de la passerelle et du connecteur : environnement Freightcom, achats ouverts, garde-fou technique, app Shopify branchée, magasinage Shopify (dernière lecture, signaux), lot en cours.",
     annotations: { title: "État de la passerelle", readOnlyHint: true, openWorldHint: false },
     inputSchema: { type: "object", additionalProperties: false, properties: {} } },
@@ -691,6 +707,9 @@ async function appelerOutil(nom, args) {
       table_shopify: TABLE_SH ? { version: TABLE_SH.version, mesure_le: TABLE_SH.mesure_le, valide_jusqu_au: TABLE_SH.valide_jusqu_au, origine_cp: TABLE_SH.origine_cp, zones: Object.keys(TABLE_SH.zones).length, rta: Object.keys(TABLE_SH.rta).length, groupes: Object.keys(TABLE_SH.groupes || {}).length } : { erreur: ERREUR_TABLE || "absente" },
       lot_en_cours: [...lots.values()].some((l) => l.statut === "en_cours"), impression_usine: imprimanteUsine(), documents_a_imprimer: docsAImprimer().length });
   }
+  if (nom === "live_etat") { const L = require("./live"); const j = L.jeton(); return Object.assign(L.etatComplet(), { interrupteur_url: j ? `https://freightcom-proxy.onrender.com/live/${j}` : null }); }
+  if (nom === "live_essai") return require("./live").essai(args.commandes);
+  if (nom === "live_interrupteur") return require("./live").interrupteur(args.action === "reprendre" ? "reprendre" : "arreter");
   if (nom === "tarifs_shopify") return { commandes: magasinage.etatCommandes(args.commandes) };
   if (nom === "bac_chitchats") return chitchats.bac();
   if (nom === "etat_ramassage") return lireRamassage(String(args.shipment_id || ""));
@@ -950,4 +969,27 @@ async function traiterImpression(req, res, chemin) {
 }
 
 
-module.exports = { traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, imprimerChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };
+// ---------- Live TikTok du 18 déc. 2026 (1.13.0, live.js) ----------
+// Même chemin que lancer_lot (mêmes verrous), règle des boîtes du dépôt, lot marqué « live » (pas de réimpression d'une étiquette déjà achetée).
+function lancerLotLive({ lot_id, commandes, regle, ajustements, nom_fichier }) {
+  nettoyer();
+  if (!RE_LOT.test(String(lot_id || ""))) throw new Error("lot_id invalide");
+  if (lots.has(lot_id)) return vueLot(lots.get(lot_id));
+  if (erreurMoteur) throw new Error(erreurMoteur);
+  if (ENV !== "production" && ENV !== "test") throw new Error("environnement Freightcom inconnu : aucun achat");
+  if (!ACHATS_ACTIVES) throw new Error("achats fermés sur la passerelle (ACHATS_ACTIVES)");
+  if ([...lots.values()].some((x) => x.statut === "en_cours")) throw new Error("un autre lot est déjà en cours : attendre sa fin");
+  const nos = [...new Set((commandes || []).map(String))];
+  if (!nos.length || nos.length > MAX_LOT || !nos.every((x) => /^\d{3,7}$/.test(x))) throw new Error(`commandes : 1 à ${MAX_LOT} numéros de commande`);
+  M.validerRegle(regle);
+  if (!appShopify()) throw new Error("app Shopify pas branchée");
+  const l = { lot_id, commandes: nos, ajustements: validerAjustements(ajustements, nos), nom_fichier: nomFichier(nom_fichier), live: true, statut: "en_cours", debut_a: maintenant(), cree: Date.now(), resultats: {}, adresses: {}, pdfs: [], pdf: null, parties: [], pages: 0, cout: 0 };
+  lots.set(lot_id, l);
+  journal(`lot du live ${lot_id} lancé : ${nos.length} commande(s)`);
+  traiterLot(l, JSON.parse(JSON.stringify(regle)));
+  return vueLot(l);
+}
+function vueLotLive(id) { const l = lots.get(id); return l ? vueLot(l) : null; }
+function lotEnCoursConnecteur() { return [...lots.values()].some((x) => x.statut === "en_cours"); }
+
+module.exports = { lancerLotLive, vueLotLive, lotEnCoursConnecteur, dateExpedition, traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, imprimerChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };

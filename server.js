@@ -16,6 +16,7 @@ const http = require("http");
 const crypto = require("crypto");
 const base = require("./base");
 const connecteur = require("./connecteur");
+const live = require("./live");
 const espace = require("./espace");
 const magasinage = require("./magasinage");
 const chitchats = require("./chitchats");
@@ -317,12 +318,14 @@ async function traiterRequete(req, res) {
     res.end(JSON.stringify(obj));
   };
 
-  if (req.url === "/" || req.url === "/health") return send(200, { ok: true, env: ENV, achats_actives: ACHATS_ACTIVES, max_achats_jour: MAX_ACHATS_JOUR, garde_technique_ttc: GARDE_TECHNIQUE, plafond_etiquette_ht: PLAFOND_HT, ramassages_actives: RAMASSAGES_ACTIVES, max_ramassages_jour: MAX_RAM_JOUR, max_adresses_jour: MAX_ADRESSES_JOUR, jeton_geocoder: !!GEOCODER_AUTH, chemin_ramassage: CHEMIN_RAM, demarre_le: DEMARRE_LE, connecteur: connecteur.etatPublic(), magasinage: Object.assign(magasinage.etatPublic(), { cle_lecture: !!CLE_MAGASINAGE }), chitchats: chitchats.etatPublic() });
+  if (req.url === "/" || req.url === "/health") return send(200, { ok: true, env: ENV, achats_actives: ACHATS_ACTIVES, max_achats_jour: MAX_ACHATS_JOUR, garde_technique_ttc: GARDE_TECHNIQUE, plafond_etiquette_ht: PLAFOND_HT, ramassages_actives: RAMASSAGES_ACTIVES, max_ramassages_jour: MAX_RAM_JOUR, max_adresses_jour: MAX_ADRESSES_JOUR, jeton_geocoder: !!GEOCODER_AUTH, chemin_ramassage: CHEMIN_RAM, demarre_le: DEMARRE_LE, connecteur: connecteur.etatPublic(), magasinage: Object.assign(magasinage.etatPublic(), { cle_lecture: !!CLE_MAGASINAGE }), chitchats: chitchats.etatPublic(), live: live.etatPublic() });
   const path = req.url.split("?")[0];
   // Connecteur du Poste : protégé par son adresse secrète (mauvais jeton = 404), pas par x-proxy-key.
   if (path.startsWith("/mcp/")) return connecteur.traiter(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur du connecteur" }); else res.end(); } catch {} });
   // Impression à l'usine : le programme du PC vient chercher les PDF des lots finis (adresse secrète, mauvais jeton = 404).
   if (path.startsWith("/impression/")) return connecteur.traiterImpression(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur d'impression" }); else res.end(); } catch {} });
+  // Live TikTok du 18 déc. 2026 (1.13.0) : interrupteur d'Alexandre (adresse secrète, mauvais jeton = 404 ; arrêter ou reprendre seulement).
+  if (path.startsWith("/live/") && path !== "/live/etat" && path !== "/live/essai") return live.traiterPage(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur du live" }); else res.end(); } catch {} });
   if (path.startsWith("/.well-known/")) return send(404, { error: "introuvable" }); // pas d'OAuth : le client du connecteur ne doit pas voir un 401
   // Deux clés : /magasinage/* n'accepte QUE la clé de lecture ; tout le reste n'accepte QUE la clé de passerelle.
   const estMagasinage = path.startsWith("/magasinage/");
@@ -330,6 +333,13 @@ async function traiterRequete(req, res) {
     if (!CLE_MAGASINAGE) return send(503, { error: "magasinage ferme : MAGASINAGE_CLE trop courte (32 caracteres au moins) ou egale a PROXY_KEY" });
     if (!egal(req.headers["x-cle-magasinage"] || "", CLE_MAGASINAGE)) return send(401, { error: "cle de lecture du magasinage invalide (en-tete x-cle-magasinage)" });
   } else if (!egal(req.headers["x-proxy-key"] || "", PROXY_KEY)) return send(401, { error: "cle de passerelle invalide" });
+  // Live (1.13.0) : journal complet, sans nom ni adresse (clé de passerelle).
+  if (path === "/live/etat" && req.method === "GET" && !estMagasinage) return send(200, live.etatComplet());
+  if (path === "/live/essai" && req.method === "POST" && !estMagasinage) {
+    let corps = ""; for await (const morceau of req) { corps += morceau; if (corps.length > 2048) return send(413, { error: "corps trop gros" }); }
+    let nos = null; try { nos = JSON.parse(corps || "{}").commandes; } catch { return send(400, { error: "JSON invalide" }); }
+    try { return send(200, await live.essai(nos)); } catch (e) { return send(502, { error: "essai du live : " + String((e && e.message) || e).slice(0, 200) }); }
+  }
   // Chit Chats (colis vers les États-Unis), étape 1 : la clé marche-t-elle ? Lecture seulement, rien de la clé n'est renvoyé.
   if (path === "/chitchats/etat" && req.method === "GET" && !estMagasinage) return send(200, await chitchats.etat());
   // Étape 2 : essai de tarifs US demandé par Alexandre (envoi non payé créé, tarifs lus, envoi supprimé ; jamais d'achat).
@@ -506,4 +516,4 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, () => console.log(`passerelle Freightcom (${ENV}) a l'ecoute sur ${PORT}`));
+server.listen(PORT, () => { console.log(`passerelle Freightcom (${ENV}) a l'ecoute sur ${PORT}`); live.demarrer(connecteur); });
