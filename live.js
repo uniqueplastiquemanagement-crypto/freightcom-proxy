@@ -32,7 +32,7 @@ const ARRET_RENDER = /^(oui|1|true)$/i.test(String(process.env.LIVE_ARRET || "")
 const REQ_LIVE = `query($q: String!, $after: String) { orders(first: 100, after: $after, query: $q, sortKey: CREATED_AT) {
   pageInfo { hasNextPage endCursor }
   nodes { id name createdAt test cancelledAt note displayFinancialStatus displayFulfillmentStatus shippingAddress { countryCodeV2 provinceCode }
-    lineItems(first: 50) { nodes { sku unfulfilledQuantity } } } } }`;
+    lineItems(first: 50) { nodes { sku title unfulfilledQuantity } } } } }`;
 
 let C = null;   // connecteur (injecté par server.js : évite un require circulaire)
 const E = {
@@ -91,6 +91,8 @@ function classer(o) {
   if (String(o.displayFinancialStatus || "").toUpperCase() !== "PAID") return null;   // pas encore payée : relue à la prochaine minute
   if (!/^(UNFULFILLED|PARTIALLY_FULFILLED)$/.test(String(o.displayFulfillmentStatus || "").toUpperCase())) return { no, statut: "ignoree", raison: "déjà traitée dans Shopify" };
   if (/ne\s+pas\s+exp[ée]di/i.test(String(o.note || ""))) return { no, statut: "au_lot", raison: "la note dit NE PAS EXPÉDIER" };
+  // 1.13.4 (Alexandre, 19 h 39 : « fait juste pas ceux-là avec les cannes ») : une commande qui contient une canne reste au lot.
+  if (((o.lineItems && o.lineItems.nodes) || []).some((l) => /canne/i.test(String(l.title || "")) && Number(l.unfulfilledQuantity || 0) > 0)) return { no, statut: "au_lot", raison: "contient une canne : laissée au lot (décision d'Alexandre)" };
   const pays = o.shippingAddress && o.shippingAddress.countryCodeV2;
   if (!pays) return { no, statut: "au_lot", raison: "pas d'adresse de livraison" };
   if (pays !== "CA") return { no, statut: "au_lot", raison: `hors Canada (${String(pays).slice(0, 2)}) : laissée au lot (décision d'Alexandre)` };
