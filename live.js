@@ -22,7 +22,7 @@ const B = require("./base");
 
 const SKUS = new Set(["PIN-LIVE-M", "PIN-LIVE-G"]);
 const DEBUT = Date.parse("2026-12-18T21:00:00Z");   // 18 déc. 2026, 16 h, heure de Toronto (UTC-5) : avancé de 17 h à 16 h pour l'essai d'Alexandre (demande de 16 h 00)
-const FIN = Date.parse("2026-12-19T02:30:00Z");     // 18 déc. 2026, 21 h 30, heure de Toronto
+const FIN = Date.parse("2026-12-19T03:30:00Z");     // 18 déc. 2026, 22 h 30, heure de Toronto (live prolongé jusqu'à 22 h, Alexandre 20 h 48 ; même marge de 30 min)
 const INTERVALLE = Math.max(20e3, Number(process.env.LIVE_INTERVALLE_MS || 60e3));
 const BOITE = "9x6x2";
 const MAX_LOT = 15, MAX_ESSAIS = 3;
@@ -50,7 +50,7 @@ function etatTexte(t = Date.now()) {
   if (E.arret_shopify) return `arrêté (étiquette « ${ETIQUETTE_ARRET} » sur le produit du live dans Shopify)`;
   if (E.arret_manuel) return "arrêté (interrupteur)";
   if (t < DEBUT) return "prêt : démarre à 16 h";
-  if (t > FIN + 3 * 60e3) return "terminé (21 h 30)";
+  if (t > FIN + 3 * 60e3) return "terminé (22 h 30)";
   return "en marche";
 }
 
@@ -86,7 +86,7 @@ function classer(o) {
   const live = ((o.lineItems && o.lineItems.nodes) || []).some((l) => Number(l.unfulfilledQuantity || 0) > 0);
   if (!live) return null;
   const cree = Date.parse(o.createdAt);
-  if (!(cree >= DEBUT && cree <= FIN)) return { no, statut: "hors_fenetre", raison: "passée hors de 17 h à 21 h 30" };
+  if (!(cree >= DEBUT && cree <= FIN)) return { no, statut: "hors_fenetre", raison: "passée hors de 16 h à 22 h 30" };
   if (o.test || o.cancelledAt) return { no, statut: "ignoree", raison: o.cancelledAt ? "annulée" : "commande d'essai" };
   if (String(o.displayFinancialStatus || "").toUpperCase() !== "PAID") return null;   // pas encore payée : relue à la prochaine minute
   if (!/^(UNFULFILLED|PARTIALLY_FULFILLED)$/.test(String(o.displayFulfillmentStatus || "").toUpperCase())) return { no, statut: "ignoree", raison: "déjà traitée dans Shopify" };
@@ -257,7 +257,7 @@ function page(j) {
 button{font-size:20px;padding:16px;width:100%;border:0;border-radius:10px;color:#fff;margin:12px 0}.stop{background:#c62828}.go{background:#2e7d32}
 table{border-collapse:collapse;width:100%;font-size:14px}td{border-bottom:1px solid #ddd;padding:6px 4px;vertical-align:top}.p{color:#666;font-size:13px}</style></head><body>
 <h1>Live TikTok · étiquettes automatiques</h1><div class="e">${esc(s.etat)}</div>
-<p>${s.achetees} étiquette(s) · ${s.au_lot} laissée(s) au lot · ${s.commandes} commande(s) du live vues · ${Number(s.cout_total_ttc || 0).toFixed(2)} $ taxes incluses<br><span class="p">Dernière lecture : ${heure(s.derniere_lecture)}${s.erreur ? " · " + esc(s.erreur) : ""} · de 17 h à 21 h 30 · page rafraîchie aux 30 s</span></p>
+<p>${s.achetees} étiquette(s) · ${s.au_lot} laissée(s) au lot · ${s.commandes} commande(s) du live vues · ${Number(s.cout_total_ttc || 0).toFixed(2)} $ taxes incluses<br><span class="p">Dernière lecture : ${heure(s.derniere_lecture)}${s.erreur ? " · " + esc(s.erreur) : ""} · de 16 h à 22 h 30 · page rafraîchie aux 30 s</span></p>
 ${bouton}<table>${lignes || "<tr><td>Aucune commande du live pour l'instant.</td></tr>"}</table></body></html>`;
 }
 function interrupteur(action) {
