@@ -82,7 +82,8 @@ function tientDans(p, regle, nom = BOITE) {
 // Classement d'une commande lue dans Shopify (sans nom ni adresse).
 function classer(o) {
   const no = String(o.name || "").replace("#", "");
-  const live = ((o.lineItems && o.lineItems.nodes) || []).some((l) => SKUS.has(String(l.sku || "").toUpperCase()) && Number(l.unfulfilledQuantity || 0) > 0);
+  // 1.13.3 (Alexandre, 19 h 35) : TOUTES les commandes payées pendant le live, pas seulement celles avec l'édition live.
+  const live = ((o.lineItems && o.lineItems.nodes) || []).some((l) => Number(l.unfulfilledQuantity || 0) > 0);
   if (!live) return null;
   const cree = Date.parse(o.createdAt);
   if (!(cree >= DEBUT && cree <= FIN)) return { no, statut: "hors_fenetre", raison: "passée hors de 17 h à 21 h 30" };
@@ -140,6 +141,8 @@ async function suivreLot(lot) {
         x.lot = lot.lot_id; x.raison = r.raison || null; x.fin_a = v.fin_a;
         if (r.statut === "achete" || r.statut === "deja_achete") x.statut = r.statut === "achete" ? "achetee" : "deja_achetee";
         else if (r.statut === "erreur" && !r.shipment_id && !/achet/i.test(String(r.raison || "")) && (x.essais || 0) + 1 < MAX_ESSAIS) { x.statut = "a_acheter"; x.essais = (x.essais || 0) + 1; }
+        // 1.13.3 : commande trop récente pour la recherche de Shopify (« introuvable ») : on la reprend à la minute suivante.
+        else if (/introuvable/i.test(String(r.raison || "")) && !r.shipment_id && (x.essais || 0) + 1 < 8) { x.statut = "a_acheter"; x.essais = (x.essais || 0) + 1; }
         else x.statut = r.plafond ? "refusee_plafond" : "au_lot";
         E.commandes.set(no, x);
       }
@@ -174,7 +177,7 @@ async function cycle() {
       else if (k.statut !== "a_acheter") E.commandes.set(k.no, Object.assign(deja, k));
     }
     if (!actif()) return;
-    const aAcheter = [...E.commandes.values()].filter((x) => x.statut === "a_acheter").sort((a, b) => Date.parse(a.cree_le) - Date.parse(b.cree_le)).slice(0, MAX_LOT).map((x) => x.no);
+    const aAcheter = [...E.commandes.values()].filter((x) => x.statut === "a_acheter" && Date.now() - Date.parse(x.cree_le || 0) >= 90e3).sort((a, b) => Date.parse(a.cree_le) - Date.parse(b.cree_le)).slice(0, MAX_LOT).map((x) => x.no);
     if (!aAcheter.length) return;
     if (C.lotEnCoursConnecteur()) { journal("un lot du Poste est en cours : on attend la prochaine minute"); return; }
     const regle = JSON.parse(JSON.stringify(B.regleDepot));
