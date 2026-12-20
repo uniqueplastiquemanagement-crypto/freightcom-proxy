@@ -307,10 +307,10 @@ function classerLigne(ligne, regle) {
   const qte = Number(ligne.unfulfilledQuantity || 0);
   if (PREFIXES_B2B.some(p => titre.startsWith(p)) || /presentoir revendeur/.test(titre)) return classerB2B(ligne, titre, qte, regle);
   // « La tour de Noël — 24 cannes revendeur » (B2B, 12 nov. 2026) : 24 cannes (12 moyennes + 12 grandes) + un plateau, emballée à part (tours_noel)
-  if (/^(la )?tour de noel\b/.test(titre) || /^TOUR-NOEL/i.test(String(ligne.sku || ""))) { const n = Number((titre.match(/(\d+)\s*cannes?/) || [])[1] || (regle.tours_noel && regle.tours_noel.cannes_par_tour) || 24); return { b2b: true, titre: ligne.title, qte, type: "tour", cannes: n * qte, note: `tour de Noël : ${n} cannes et un plateau par tour` }; }
+  if (/^(la )?tour (de noel|mystere)\b/.test(titre) || /^TOUR-NOEL/i.test(String(ligne.sku || ""))) { const n = Number((titre.match(/(\d+)\s*cannes?/) || [])[1] || (regle.tours_noel && regle.tours_noel.cannes_par_tour) || 24); return { b2b: true, titre: ligne.title, qte, type: "tour", cannes: n * qte, note: `tour mystère : ${n} cannes et un plateau par tour` }; }
   // « Canne de Noël — revendeur (par 3) » (B2B, 12 nov. 2026) : une canne = une pince mystère de la grandeur de la variante ;
   // la quantité de la ligne = le nombre de cannes (vendues par 3). Poids et place dans le carton : cannes_noel.
-  if (/^cannes? de noel\b/.test(titre) || /^CAN-DIS-/i.test(String(ligne.sku || ""))) {
+  if ((/^cannes? de noel\b/.test(titre) || /^cannes? (de )?pince mystere\b.*\brevendeur\b/.test(titre)) || /^CAN-DIS-/i.test(String(ligne.sku || ""))) {
     const s = (String(ligne.sku || "").match(/-([PMG])$/i) || [])[1];
     const t = tailleDepuis(ligne, regle) || tailleMot(ligne.variantTitle) || (s ? s.toUpperCase() : null);
     return { b2b: true, titre: ligne.title, qte, type: "canne", cannes: { [t || "G"]: qte }, inconnu: !t };
@@ -319,7 +319,7 @@ function classerLigne(ligne, regle) {
   if (/^pince surprise offerte\b/.test(titre) || /^BONUS-SURPRISE$/i.test(String(ligne.sku || ""))) return { type: "pinces", pinces: { M: qte }, titre: ligne.title };
   // « Pince mystère en canne — Noël 2026 » (détail, 14 nov. 2026) : une canne = une pince de la grandeur de la variante,
   // dans sa boîte à cannes (cannes_detail) ; une commande B2B qui en contient suit les cannes revendeur (cannes_noel).
-  if (/^pince mystere en canne\b/.test(titre) || /^CAN-MYS-/i.test(String(ligne.sku || ""))) {
+  if (/^(pince mystere en canne|cannes? (de )?pince mystere)\b/.test(titre) || /^CAN-MYS-/i.test(String(ligne.sku || ""))) {
     const s = (String(ligne.sku || "").match(/-([PMG])$/i) || [])[1];
     const t = tailleDepuis(ligne, regle) || tailleMot(ligne.variantTitle) || (s ? s.toUpperCase() : null);
     return { titre: ligne.title, qte, type: "canne_detail", cannes: { [t || "G"]: qte }, inconnu: !t };
@@ -439,11 +439,11 @@ function planCommande(c, regle) {
   if (!estB2B) for (const x of classes) if (x.type === "canne_detail") for (const [t, n] of Object.entries(x.cannes)) cannesD[t] += n;
   const nbCannesD = cannesD.P + cannesD.M + cannesD.G;
   const nbCannes = cannes.P + cannes.M + cannes.G;
-  if (nbCannes && !cn) raisons.push(R("AUCUNE_BOITE", "cannes de Noël : règle des boîtes sans cannes_noel, à traiter à la main"));
+  if (nbCannes && !cn) raisons.push(R("AUCUNE_BOITE", "cannes de pince mystère : règle des boîtes sans cannes_noel, à traiter à la main"));
   const gCannes = cn ? ["P", "M", "G"].reduce((s, k) => s + cannes[k] * cn.poids_g[k], 0) : 0;
   const placeCannes = cn ? Math.ceil(nbCannes * cn.place_pinces) : 0;
   const place = equiv + placeCannes;
-  if (nbCannes && cn) notes.push(`cannes de Noël : ${nbCannes} (P ${cannes.P} · M ${cannes.M} · G ${cannes.G}), ${Math.round(gCannes)} g, place de ${placeCannes} pinces dans le carton` + (cn.a_confirmer ? ` (${cn.a_confirmer})` : ""));
+  if (nbCannes && cn) notes.push(`cannes de pince mystère : ${nbCannes} (P ${cannes.P} · M ${cannes.M} · G ${cannes.G}), ${Math.round(gCannes)} g, place de ${placeCannes} pinces dans le carton` + (cn.a_confirmer ? ` (${cn.a_confirmer})` : ""));
   if (!equiv && !presentoirs && !tours && !nbCannes && !nbCannesD && !inconnus.length && !kitsInconnus.length) raisons.push(R("AUCUNE_PINCE", "aucune pince ni présentoir à expédier : à vérifier à la main"));
   const nbFin = contenu.boite_financement;
   const seule = !estB2B && !nbFin && equiv > 0 && !tours && !nbCannes && !nbCannesD ? choisirBoite(regle, pieces) : null;
@@ -455,7 +455,7 @@ function planCommande(c, regle) {
   if (tours > 0) {
     const tn = regle.tours_noel;
     const carton = (v) => (regle.cartons || []).find(c => c.nom === v.carton);
-    if (!tn || !carton(tn.une) || !carton(tn.une_plus) || !carton(tn.deux)) raisons.push(R("AUCUNE_BOITE", "tour de Noël : règle des boîtes sans tours_noel, à traiter à la main"));
+    if (!tn || !carton(tn.une) || !carton(tn.une_plus) || !carton(tn.deux)) raisons.push(R("AUCUNE_BOITE", "tour mystère : règle des boîtes sans tours_noel, à traiter à la main"));
     else {
       const gPinces = ["P", "M", "G"].reduce((s, k) => s + pieces[k] * regle.poids_g[k], 0) + gCannes;
       const ajout = `${equiv ? equiv + " pinces" : ""}${equiv && nbCannes ? " et " : ""}${nbCannes ? nbCannes + " cannes" : ""} ajoutées`;
@@ -466,12 +466,12 @@ function planCommande(c, regle) {
         // un palier de tours_noel.paliers_plus d'abord (19 nov. 2026 : 1 tour + 25 à 50 pinces → 20x14x10), sinon une_plus (14x14x14)
         const pal = peut && place > tn.une.pinces_max ? (tn.paliers_plus || []).find((p) => place >= p.pinces_min && place <= p.pinces_max && carton(p)) : null;
         if (peut && place <= tn.une.pinces_max) { colis.push(boiteTour(tn.une, Math.round(tn.une.kg * 1000 + gPinces), 1, tn.une.consigne + (place ? ` (${ajout})` : ""))); pincesAvecTour = place > 0; }
-        else if (pal) { colis.push(boiteTour(pal, Math.round(pal.kg * 1000 + gPinces), 1, pal.consigne + ` (${ajout})`)); pincesAvecTour = true; if (pal.a_confirmer) notes.push("tour de Noël : " + pal.a_confirmer); }
-        else if (peut && place <= tn.une_plus.pinces_max) { colis.push(boiteTour(tn.une_plus, Math.round(tn.une_plus.kg * 1000 + gPinces), 1, tn.une_plus.consigne + ` (${ajout})`)); pincesAvecTour = true; if (tn.une_plus.a_confirmer) notes.push("tour de Noël : " + tn.une_plus.a_confirmer); }
+        else if (pal) { colis.push(boiteTour(pal, Math.round(pal.kg * 1000 + gPinces), 1, pal.consigne + ` (${ajout})`)); pincesAvecTour = true; if (pal.a_confirmer) notes.push("tour mystère : " + pal.a_confirmer); }
+        else if (peut && place <= tn.une_plus.pinces_max) { colis.push(boiteTour(tn.une_plus, Math.round(tn.une_plus.kg * 1000 + gPinces), 1, tn.une_plus.consigne + ` (${ajout})`)); pincesAvecTour = true; if (tn.une_plus.a_confirmer) notes.push("tour mystère : " + tn.une_plus.a_confirmer); }
         else colis.push(boiteTour(tn.une, Math.round(tn.une.kg * 1000), 1, tn.une.consigne));
       }
-      notes.push(`tour de Noël (${tours} tour${tours > 1 ? "s" : ""}) : ` + colis.map(c => `${c.boite} pour ${c.tours} tour${c.tours > 1 ? "s" : ""} — ${c.consigne}`).join(" + "));
-      if (colis.length > LIMITES.COLIS_MAX) { colis = []; raisons.push(R("AUCUNE_BOITE", `${tours} tours de Noël : plus de ${LIMITES.COLIS_MAX} boîtes, à traiter à la main`)); }
+      notes.push(`tour mystère (${tours} tour${tours > 1 ? "s" : ""}) : ` + colis.map(c => `${c.boite} pour ${c.tours} tour${c.tours > 1 ? "s" : ""} — ${c.consigne}`).join(" + "));
+      if (colis.length > LIMITES.COLIS_MAX) { colis = []; raisons.push(R("AUCUNE_BOITE", `${tours} tours mystère : plus de ${LIMITES.COLIS_MAX} boîtes, à traiter à la main`)); }
     }
   }
   // Boîtes de financement : empilées dans les cartons de financement, aussi pour un organisme B2B qui n'achète que des boîtes
@@ -503,7 +503,7 @@ function planCommande(c, regle) {
   } else if (place > 0 || presentoirs > 0) {
     format = grosFormat(regle, Math.max(place, 1), presentoirs > 0);
     if (format && colis.length + format.length > LIMITES.COLIS_MAX) format = null;
-    if (!format) raisons.push(R("AUCUNE_BOITE", `commande trop grosse (${equiv} pinces${nbCannes ? `, ${nbCannes} cannes` : ""}${tours ? ` et ${tours} tour(s) de Noël` : ""}) : plus de ${LIMITES.COLIS_MAX} cartons, à traiter à la main`));
+    if (!format) raisons.push(R("AUCUNE_BOITE", `commande trop grosse (${equiv} pinces${nbCannes ? `, ${nbCannes} cannes` : ""}${tours ? ` et ${tours} tour(s) mystère` : ""}) : plus de ${LIMITES.COLIS_MAX} cartons, à traiter à la main`));
     else {
       // Poids : celui du tableau des cartons, ou le poids réel des pinces s'il est plus lourd (ex. 90 grandes à 60 g + carton > 5 kg)
       const gPinces = ["P", "M", "G"].reduce((s, k) => s + pieces[k] * regle.poids_g[k], 0) + gCannes;
