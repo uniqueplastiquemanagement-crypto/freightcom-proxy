@@ -16,6 +16,7 @@ const http = require("http");
 const crypto = require("crypto");
 const base = require("./base");
 const connecteur = require("./connecteur");
+const impression = require("./impression");
 const live = require("./live");
 const espace = require("./espace");
 const magasinage = require("./magasinage");
@@ -324,6 +325,8 @@ async function traiterRequete(req, res) {
   if (path.startsWith("/mcp/")) return connecteur.traiter(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur du connecteur" }); else res.end(); } catch {} });
   // Impression à l'usine : le programme du PC vient chercher les PDF des lots finis (adresse secrète, mauvais jeton = 404).
   if (path.startsWith("/impression/")) return connecteur.traiterImpression(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur d'impression" }); else res.end(); } catch {} });
+  // Connecteur « Imprimante de l'usine » (1.14.0) : imprimer seulement (jeton à part, ou billet de dépôt à usage unique ; sinon 404).
+  if (path.startsWith("/mcp-impression/") || path.startsWith("/depot-impression/")) return impression.traiter(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur d'impression" }); else res.end(); } catch {} });
   // Live TikTok du 18 déc. 2026 (1.13.0) : interrupteur d'Alexandre (adresse secrète, mauvais jeton = 404 ; arrêter ou reprendre seulement).
   if (path.startsWith("/live/") && path !== "/live/etat" && path !== "/live/essai") return live.traiterPage(req, res, path).catch(() => { try { if (!res.headersSent) send(500, { error: "erreur du live" }); else res.end(); } catch {} });
   if (path.startsWith("/.well-known/")) return send(404, { error: "introuvable" }); // pas d'OAuth : le client du connecteur ne doit pas voir un 401

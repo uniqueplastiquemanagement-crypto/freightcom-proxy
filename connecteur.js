@@ -37,7 +37,7 @@ const { M, erreurMoteur, SHOP, appShopify, shopify, REQ_COMMANDES, cpNorm, maint
 let PDFDocument = null;
 try { ({ PDFDocument } = require("pdf-lib")); } catch { /* signalé par l'outil etat */ }
 
-const VERSION = "1.13.5";
+const VERSION = "1.14.0";
 const PORT = process.env.PORT || 10000;
 const PROXY_KEY = process.env.PROXY_KEY || "";
 const ENV = (process.env.FREIGHTCOM_ENV || "test").toLowerCase();
@@ -715,15 +715,7 @@ async function appelerOutil(nom, args) {
   if (nom === "etat_ramassage") return lireRamassage(String(args.shipment_id || ""));
   if (nom === "reserver_ramassage") return reserverRamassage(args || {});
   if (nom === "imprimer_document") return recevoirDocument(args);
-  if (nom === "etat_impression") {
-    // null = inconnu de la passerelle (redémarrée, ou plus de 2 h pour un document) : on ne saura plus s'il est sorti.
-    const liste = (x, re) => (Array.isArray(x) ? [...new Set(x.map(String))].filter((v) => re.test(v)).slice(0, 50) : []);
-    nettoyer(); nettoyerDocs();
-    const documents = {}, lotsVus = {};
-    for (const d of liste(args.documents, RE_DOC)) { const x = docs.get(d); documents[d] = x ? { type: x.type, pret: !!x.html, imprime_usine: x.imprime_usine || null } : null; }
-    for (const l of liste(args.lots, RE_LOT)) { const x = lots.get(l); lotsVus[l] = x ? { statut: x.statut, pages: x.pages || 0, pdf: !!x.pdf, imprime_usine: x.imprime_usine || null } : null; }
-    return { documents, lots: lotsVus, impression_usine: imprimanteUsine() };
-  }
+  if (nom === "etat_impression") return etatImpression(args.documents, args.lots);
   const id = String(args.lot_id || "");
   if (!RE_LOT.test(id)) throw new Error("lot_id invalide");
   if (nom === "etat_lot") { const l = lots.get(id); if (!l) throw new Error("lot inconnu de la passerelle (redémarrée ?) : relancer le lot depuis le Poste"); return vueLot(l); }
@@ -914,6 +906,42 @@ async function imprimerChitChats(nos) {
   }
   return { imprimante_usine: imprimanteUsine(), commandes: res };
 }
+function etatImpression(docsVoulus, lotsVoulus) {
+  // null = inconnu de la passerelle (redémarrée, ou plus de 2 h pour un document) : on ne saura plus s'il est sorti.
+  const liste = (x, re) => (Array.isArray(x) ? [...new Set(x.map(String))].filter((v) => re.test(v)).slice(0, 50) : []);
+  nettoyer(); nettoyerDocs();
+  const documents = {}, lotsVus = {};
+  for (const d of liste(docsVoulus, RE_DOC)) { const x = docs.get(d); documents[d] = x ? { type: x.type, pret: !!x.html, imprime_usine: x.imprime_usine || null } : null; }
+  for (const l of liste(lotsVoulus, RE_LOT)) { const x = lots.get(l); lotsVus[l] = x ? { statut: x.statut, pages: x.pages || 0, pdf: !!x.pdf, imprime_usine: x.imprime_usine || null } : null; }
+  return { documents, lots: lotsVus, impression_usine: imprimanteUsine() };
+}
+// 1.14.0 : dépôts du connecteur « Imprimante de l'usine » (impression.js). Une lettre = des images de pages ; la page HTML est
+// écrite ici, rien du dépôt n'y entre à part les octets des images (base64). Pour le PC, c'est un document « bons_b2b » comme
+// les autres (Edge -> PDF -> Brother couleur) : son programme ne change pas.
+function deposerLettre(doc_id, pages, copies) {
+  nettoyerDocs();
+  if (!RE_DOC.test(doc_id) || docs.has(doc_id)) throw new Error("doc_id invalide");
+  if (docs.size >= DOCS_MAX) throw new Error("trop de documents en attente : le PC de l'usine est-il allumé ?");
+  if (!Array.isArray(pages) || !pages.length || pages.length > 10) throw new Error("pages : 1 à 10 images");
+  const sources = pages.map((p, i) => {
+    if (typeof p !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(p)) throw new Error(`page ${i + 1} : base64 illisible`);
+    const o = Buffer.from(p, "base64");
+    const mime = o.length > 100 && o[0] === 0xff && o[1] === 0xd8 && o[2] === 0xff ? "image/jpeg" : o.length > 100 && o.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" ? "image/png" : null;
+    if (!mime) throw new Error(`page ${i + 1} : ni JPEG ni PNG`);
+    return `data:${mime};base64,${o.toString("base64")}`;
+  });
+  let corps = "";
+  for (let c = 0; c < copies; c++) for (const s of sources) corps += `<div class="p"><img alt="" src="${s}"></div>`;
+  const html = Buffer.from(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Document</title><style>@page{size:8.5in 11in;margin:0}html,body{margin:0;padding:0}.p{width:8.5in;height:10.99in;overflow:hidden;break-after:page}.p:last-child{break-after:auto}img{display:block;width:100%;height:100%;object-fit:contain}</style></head><body>${corps}</body></html>`, "utf8");
+  if (html.length > DOC_MAX_OCTETS) throw new Error("document trop gros : moins de copies, ou images plus légères");
+  docs.set(doc_id, { doc_id, type: "bons_b2b", images: true, lot: null, n: 1, parties: [""], cree: Date.now(), cree_a: maintenant(), pret_a: maintenant(), pages: pages.length * copies, html, sha: crypto.createHash("sha256").update(html).digest("hex"), imprime_usine: null });
+}
+async function deposerEtiquette(doc_id, pdf) {
+  const b64 = pdf.toString("base64"), n = Math.ceil(b64.length / DOC_PARTIE_MAX);
+  if (docs.has(doc_id)) throw new Error("doc_id invalide");
+  if (!n || n > 20) throw new Error("PDF vide ou trop gros");
+  for (let i = 0; i < n; i++) await recevoirDocument({ doc_id, type: "etiquettes", partie: i, parties: n, base64: b64.slice(i * DOC_PARTIE_MAX, (i + 1) * DOC_PARTIE_MAX) });
+}
 function imprimanteUsine() {
   return { en_ligne: !!impressionVu && Date.now() - impressionVu < IMPRESSION_EN_LIGNE_MS, vu_a: impressionVu ? new Date(impressionVu).toISOString() : null,
     session_active_vue_a: sessionActiveVue ? new Date(sessionActiveVue).toISOString() : null, programme: versionPc };
@@ -949,7 +977,7 @@ async function traiterImpression(req, res, chemin) {
       if (req.method !== "GET") return fin(405, { error: "GET seulement" });
       if ((m[6] === "pdf") !== (d.type === "etiquettes")) return fin(404, { error: "document inconnu ou pas prêt" });
       res.writeHead(200, Object.assign({ "content-length": String(d.html.length), "cache-control": "no-store", "x-content-type-options": "nosniff" }, d.type === "etiquettes"
-        ? { "content-type": "application/pdf" } : { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'" }));
+        ? { "content-type": "application/pdf" } : { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'" + (d.images ? "; img-src data:" : "") }));
       return res.end(d.html);
     }
     if (req.method !== "POST") return fin(405, { error: "POST seulement" });
@@ -992,4 +1020,4 @@ function lancerLotLive({ lot_id, commandes, regle, ajustements, nom_fichier }) {
 function vueLotLive(id) { const l = lots.get(id); return l ? vueLot(l) : null; }
 function lotEnCoursConnecteur() { return [...lots.values()].some((x) => x.statut === "en_cours"); }
 
-module.exports = { lancerLotLive, vueLotLive, lotEnCoursConnecteur, dateExpedition, traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, imprimerChitChats, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };
+module.exports = { lancerLotLive, vueLotLive, lotEnCoursConnecteur, dateExpedition, traiter, traiterImpression, etatPublic, jetonConnecteur, jetonImpression, essaiChitChats, imprimerChitChats, etatImpression, deposerLettre, deposerEtiquette, _test: { horsCanada, horsQuebec, chitchatsCanada, docs, recevoirDocument, nomFichier, dateExpedition, signauxAdresse, civiqueEtRue, numeroCivique, rueEgale, villeNorm, propre, messageAchat, validerAjustements, ajuster, appelerOutil, lots } };
